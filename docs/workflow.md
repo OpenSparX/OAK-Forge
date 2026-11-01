@@ -24,8 +24,7 @@ manifest 是 JSON，`schema_version` 为 1，`stages` 为非空数组。参考�
 
 ```json
 {"gates": {
-  "ppl_ratio": {"max": 1.05},
-  "top1_matches": {"min": 922},
+  "correctness": {"min": 0.99},
   "state_exact": {"equals": true},
   "full_htp": {"equals": true},
   "ttft_seconds": {"max": 5.0},
@@ -38,3 +37,5 @@ measurements 必须是同一阶段声明的输出。缺字段或 NaN/Inf 会拒�
 冻结后修改 DAG、Skill 或输入，运行会停止。已登记输出变化也会停止。修复使用新 workspace/候选，旧失败记录保留。底层版本 API 可经 `oak-forge jobs --root WORKSPACE/runtime --help` 查看。
 
 失败时停止调度新阶段，已经运行的独立阶段不会被偷偷取消。`--timeout` 是 coordinator 本次运行的时间上限，不等于所有任务累计工程预算；单任务 `timeout_s` 另行生效。
+
+Worker 输出不能覆盖 workflow.json、freeze.json、result.json、coordinator 文件或 runtime/receipts/decisions 内部状态。`goal` 可提供项目任务目标；context 导出会包含 goal、阶段与已有上游回执。

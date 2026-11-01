@@ -1,21 +1,24 @@
 {
   "schema_version": 1,
-  "release": "0.1.1",
-  "kind": "product_packaging_validation_not_new_NPU_model_acceptance",
-  "recorded_utc": "2026-11-01T12:41:01.807353+00:00",
-  "runtime_dependencies": [],
+  "release": "0.2.0",
+  "branch": "codex/agent-framework-product",
+  "scope": "Model-independent Agent framework product; no model-specific code/assets, GPU, ADB or provider calls",
+  "recorded_utc": "2026-11-01T13:38:59.381793+00:00",
   "source_files_sha256": {
-    "src/oak_forge/__init__.py": "ace39a64d70797d194874ab981194092a5d4d2ac925bd377c9d3200fe96c89fb",
+    "src/oak_forge/__init__.py": "c457ba5c4d63e35e8462a7f5652a26a35de49abe3ebb9b86e0825af2d0f8215c",
     "src/oak_forge/__main__.py": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
-    "src/oak_forge/acceptance.py": "da34f63f10b6e544e3eb3dec5493f8c4e7d8da52bc702f85dd9aa79c57479b61",
+    "src/oak_forge/acceptance.py": "9f6a83b70a7d312b65b00cc2c01018bbf1bf1a16aed84986090abd0fb6923767",
     "src/oak_forge/artifacts.py": "5408200cf511619cbefd58adc5875c2e63e1b6255e75a38ef8fb8fd8a19ebea4",
-    "src/oak_forge/cli.py": "6472fc2190cb143243fff9465b8a31fc1ac03339502850c5b7beba5bf88f7261",
+    "src/oak_forge/cli.py": "f9bdc67feff1e915948bcf1574df1696d165670b794fe6af3eed5cd35cd21ffa",
     "src/oak_forge/data/demo.json": "7adece5a08991ffc8bb7785b9fea5d421e9b44f9882bad1fc3448d7b03b6bf35",
     "src/oak_forge/data/skills/experiment-recovery/SKILL.md": "286742e708613c0c77ed6c0566f232a22664559347772ba5bd962aed155b72b2",
     "src/oak_forge/data/skills/npu-inference/SKILL.md": "a15632f3944d8f989d0dd7deefda77ac7fd376af4b559ef36cc1c44f8df68759",
     "src/oak_forge/data/skills/numerical-validation/SKILL.md": "84492f1ef4e2448365c744733c47e188b0f3f59359bbfaa19874cca37c4e7022",
+    "src/oak_forge/data/team_worker.py": "36818112f9c7253667abb958d9d25e4b205eb78f832fda51fed087c10a52e7f4",
     "src/oak_forge/demo_worker.py": "792302f07630103401e47c1861e1eeb86412a8b422f2bdc20be5ee5bb5cfd733",
+    "src/oak_forge/doctor.py": "773f223d4a22b13684bf2c171dfd17da5f24116459cae9735382a3f93f23370c",
     "src/oak_forge/platform.py": "482034d4f8f7920b24814eeb1801e01a967d7279a29de4b679be45ebc1565688",
+    "src/oak_forge/project.py": "946a130b86743a4b2fc4f53d64106628720a9239588778c57258d89212239745",
     "src/oak_forge/router.py": "fb428e7bb034ae64eff63078b2b95e6910aa5de5cece28b2529d6556ba431941",
     "src/oak_forge/runtime/__init__.py": "020012a9093bd9fce1ec3c0dd648137ee1e0adae74770267a43d644d43c63f16",
     "src/oak_forge/runtime/__main__.py": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
@@ -23,75 +26,55 @@
     "src/oak_forge/runtime/entry.py": "23a7f8190dd37fe58a8eb387825e323e7c5ce95fc41a8083d2c88aa0042f73d3",
     "src/oak_forge/runtime/kernel.py": "e113ceec95c0f8f54ca3f2e2377965f318a6dbde6827906d12bda74a29431461",
     "src/oak_forge/skills.py": "d6f453b3a9cd829a0998bd7b4c497f2b463d38c28a96d5d784e0d1aca3abbf1f",
-    "src/oak_forge/workflow.py": "0af319ededb589273ffe565355009ba8bdecb6a32b67ed2cf1eecbd77b2cf3af",
+    "src/oak_forge/worker.py": "fbff14ff3c64cb72b50caabd3b80af5fe729713a61aabb11abaf860e87cad7ff",
+    "src/oak_forge/workflow.py": "6cd92983ff91d0c5ddaf46d70a7de07105757406abf620eef95d2e9b4618eb17",
     "tests/runtime_fault_suite.py": "ed9b89601a4d95fb9be1a41fffa7eced4b86f5f868d1118ad724b58d2ef1c925",
-    "tests/test_product.py": "0567952630e9b01b1e326b4535de25fc8437371391636947ccfccd7cbe5c6d36",
-    "scripts/release_check.py": "bd73d1982dd4e71a265a2df0e89c5996f450f6acad61ccb4728d4f091e505c77",
-    "references/gemma3-v81/README.md": "494cbdd78cae9fbfd26fbb17e2698e28ee2289d1372eab8816fb2c4014e97081",
-    "references/gemma3-v81/build.py": "a4013398e1f09a8e7d16c05968d4836bfef4d9d1d87bc1046ecd90362d5f21f6",
-    "references/gemma3-v81/qnn_runner_c2.cpp": "00b337e8795361b6ea597dc88eee69dcc80fc4062742e1e94546d441b17ff581",
-    "references/gemma3-v81/tagged_cache.cpp": "6c08194c65b0817b342123f6dd94e877bdf90b1d0e3173ffd73075338e7743c8"
+    "tests/test_framework.py": "fa533f777f3262f5d52c5727b262af42f95be4dd2cef1d4353e3ecdb2a0c3920",
+    "tests/test_product.py": "e4e4f49ad92e5243a421c3717cee2d62c00652a6d42b9466511301846081b289",
+    "scripts/release_check.py": "597b117208ec0b74674c30bb62fb9c14822f1ed3e490d867246742a11d6801e6",
+    "scripts/verify_onboarding.py": "5c6160dde2b868c2d4b1ab70889ba0e0952c260c240c9830977f28c943d677be"
   },
-  "results": {
+  "validation": {
     "macOS_python_3_13": {
-      "unit_tests_total": 27,
-      "passed": 22,
-      "Linux_only_skipped": 5,
-      "skill_validations": 3
+      "tests_total": 42,
+      "passed": 33,
+      "Linux_only_skipped": 9
     },
-    "Linux_python_3_10": {
-      "isolated_wheel_install": true,
-      "installed_wheel_unit_tests_passed": 27,
-      "real_process_fault_tests_passed": 8,
-      "detached_cpu_demo": "completed_accepted",
-      "runtime_source_payload_matches_wheel": true,
-      "server_GPU_compute_devices_used": 0,
-      "board_NPU_jobs": 0,
-      "0.1.1_CPU_demo": "completed_accepted"
+    "Linux_python_3_10_source": {
+      "unit_tests_passed": 42,
+      "real_process_fault_tests_passed": 8
     },
-    "native_reference_CPU": {
-      "compile_pass": true,
-      "requires_external_QNN_type_headers": true,
-      "tagged_step_checks": 11429,
-      "plans": 26,
-      "policies": 2,
-      "heads_checked": 256,
-      "NPU_numerical_proof": false
+    "isolated_installed_wheel_on_NAS": {
+      "unit_tests_passed": 42,
+      "onboarding_checks": [
+        "installed_templates",
+        "project_paths_with_spaces",
+        "handoff_export",
+        "five_role_acceptance",
+        "resume_no_replay",
+        "coordinator_identity",
+        "bad_candidate_rejected",
+        "archive_blocked"
+      ],
+      "passed": true
     },
-    "release_content_scan": "PASS",
-    "new_external_LLM_calls": 0
+    "document_links_and_release_content_scan": "PASS",
+    "new_GPU_compute_devices": 0,
+    "new_board_jobs": 0,
+    "external_LLM_calls": 0
   },
   "preserved_packaging_failures": [
     {
-      "attempt": "initial fault suite",
-      "reason": "cleanup helper expected per-job liveness keys in a list snapshot",
-      "repair": "inspect each recorded process identity directly"
-    },
-    {
-      "attempt": "second fault suite",
-      "reason": "short sleep fixture completed before running-state poll observed it",
-      "repair": "explicit release gates preserve the required live-process interval"
-    },
-    {
-      "attempt": "reference build",
-      "reason": "tagged native test depends on original include filename and QNN SDK type headers",
-      "repair": "change include filename only and require explicit external SDK headers"
-    },
-    {
-      "attempt": "system venv bootstrap",
-      "reason": "execution host lacks bundled ensurepip",
-      "repair": "isolated no-pip venv bootstrapped from trusted Python-bundled pip wheel; no global packages changed"
-    },
-    {
-      "attempt": "v0.1.0 GitHub CI",
-      "run": "https://github.com/OpenSparX/OAK-Forge/actions/runs/41307035011",
-      "reason": "Cancellation observed in child bootstrap before supervisor poll was incorrectly classified as failed",
-      "repair": "Durable abort receipt bound to child PID/starttime/boot_id and immutable spec SHA; regression added. v0.1.0 tag unchanged."
+      "attempt": "first installed-wheel NAS test run",
+      "result": "8 test teardown errors; command/domain assertions were not the cause",
+      "cause": "Test cleanup deleted NAS runtime directories before registered Kernel file-descriptor closers ran",
+      "repair": "Run resource cleanups before TemporaryDirectory deletion; wait for terminal-job supervisors to exit before onboarding cleanup",
+      "rerun": "42 tests and all8 onboarding checks passed on the NAS-backed isolated wheel environment"
     }
   ],
-  "limits": [
-    "CPU synthetic and process tests do not establish fresh NPU model acceptance",
-    "GitHub-hosted matrix configured; validation above was recorded before publication",
-    "Full execution logs retained in internal validation workspace; public summary contains no host paths or credentials"
+  "claims": [
+    "CPU fixtures validate protocol behavior, not model inference or LLM intelligence",
+    "Historical experiments motivate the framework; no general SOTA or causal cost/speed claim",
+    "Single pinned Linux host with cooperative resource ownership; not distributed execution or malicious sameUID isolation"
   ]
 }

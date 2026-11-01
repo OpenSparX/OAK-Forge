@@ -15,6 +15,12 @@ def check(contract: dict, measurements: dict) -> dict:
     for name, rule in gates.items():
         if not isinstance(rule, dict) or set(rule) - {"min", "max", "equals"} or not rule:
             raise ValueError("invalid gate: " + name)
+        for op, threshold in rule.items():
+            if op in {"min", "max"} and (isinstance(threshold, bool) or not isinstance(threshold, Real)
+                                          or not math.isfinite(threshold)):
+                raise ValueError("invalid threshold: " + name)
+        if "min" in rule and "max" in rule and rule["min"] > rule["max"]:
+            raise ValueError("inverted gate bounds: " + name)
         if name not in measurements:
             results[name] = {"pass": False, "reason": "missing_measurement"}
             continue

@@ -35,6 +35,13 @@ def main():
         bundled = root / "src/oak_forge/data/skills" / path.parent.name / path.name
         if not bundled.exists() or path.read_bytes() != bundled.read_bytes():
             errors.append([str(path.relative_to(root)), "bundled_skill_drift"])
+    for path in [root / "README.md", root / "NOTICE.md", *sorted((root / "docs").glob("*.md"))]:
+        for target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", path.read_text()):
+            if target.startswith(("https://", "http://", "mailto:", "#")):
+                continue
+            file = target.split("#", 1)[0]
+            if not (path.parent / file).is_file():
+                errors.append([str(path.relative_to(root)), "broken_document_link:" + target])
     print(json.dumps({"pass": not errors, "files_checked": count, "errors": errors}))
     return bool(errors)
 

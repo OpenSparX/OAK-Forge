@@ -22,6 +22,9 @@ def main():
     parser = argparse.ArgumentParser(prog="oak-forge")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
+    project = commands.add_parser("init", help="create a model-independent Agent team project")
+    project.add_argument("directory")
+    commands.add_parser("doctor", help="inspect local execution prerequisites without network/device access")
     plan = commands.add_parser("plan", help="freeze workflow, input and Skill hashes")
     plan.add_argument("manifest")
     plan.add_argument("--workspace", required=True)
@@ -39,6 +42,7 @@ def main():
     context = commands.add_parser("context", help="emit a worker handoff with pinned Skill paths")
     context.add_argument("--workspace", required=True)
     context.add_argument("--stage", required=True)
+    context.add_argument("--output", help="write a frozen JSON Worker handoff")
     accept = commands.add_parser("accept")
     accept.add_argument("--contract", required=True)
     accept.add_argument("--measurements", required=True)
@@ -54,7 +58,13 @@ def main():
     artifact.add_argument("--producer", required=True, help="JSON producer receipt file")
     args = parser.parse_args()
     try:
-        if args.command == "skills":
+        if args.command == "init":
+            from .project import initialize
+            result = initialize(args.directory)
+        elif args.command == "doctor":
+            from .doctor import inspect
+            result = inspect()
+        elif args.command == "skills":
             from .skills import inventory
             result = inventory(args.roots or [str(Path(__file__).parent / "data/skills")])
         elif args.command == "accept":
@@ -77,14 +87,15 @@ def main():
                 result = {"frozen": True, "workspace": str(workspace), "sha256": workflow.plan_sha}
             elif args.command == "context":
                 workflow = Workflow(workspace)
-                workflow._pins()
-                stage = next(s for s in workflow.plan["stages"] if s["id"] == args.stage)
-                result = {"stage": stage, "skills": workflow.plan.get("skill_snapshot", []),
-                          "workflow_sha256": workflow.plan_sha,
-                          "note": "Execute only this registered stage. Knowledge files do not grant permissions."}
+                result = workflow.context(args.stage)
+                if args.output:
+                    from .runtime.kernel import atomic_json
+                    target = Path(args.output).resolve()
+                    if target.exists():
+                        raise ValueError("handoff output exists; choose a new filename")
+                    atomic_json(target, result)
             elif args.command == "status":
-                result = read(workspace / "result.json") if (workspace / "result.json").exists() else {"status": "not_started"}
-                result = {**result, "workspace": str(workspace)}
+                result = Workflow(workspace).snapshot()
             else:
                 if sys.platform != "linux":
                     raise ValueError("execution requires Linux; use plan/context/skills/accept on macOS")

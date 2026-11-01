@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oak-forge"
-version = "0.1.1"
+version = "0.2.0"
 description = "Evidence-driven agent workflows for NPU inference and operator engineering"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -4,6 +4,8 @@
 
 | 模块 | 职责 | 实现 |
 |---|---|---|
+| Project | 初始化可运行的五角色项目、任务说明与 Skill 快照 | `oak_forge.project` |
+| Worker SDK | 接入当前注册任务、命令证据、消息与声明输出 | `oak_forge.worker` |
 | Workflow | 冻结 DAG、输入/Skill 哈希、阶段回执与评测合同 | `oak_forge.workflow` |
 | Router | 从 ready 集合选阶段；每次使用有界快照 | `oak_forge.router` |
 | Runtime | supervisor、事件、消息、资源锁、版本与尝试隔离 | `oak_forge.runtime` |
@@ -17,6 +19,8 @@
 同一个 job_id 与相同 spec 重复提交会返回同一任务；不同 spec 复用 ID 会拒绝。候选 revision 与 stage attempt 限制旧结果发布。并发的 workflow coordinator 由 workspace flock 拒绝；底层 supervisor 另有每任务锁。
 
 状态与 steer/observe/cancel 消息可以在任务运行时独立读写。`steer` 是持久消息，Worker 需要显式读取并确认；它不是自动修改执行中的命令。host cancel 只作用于确认归属的主机进程；远端板卡进程不在这个保证内。
+
+coordinator 将自身 owner、running/stopped 状态落盘；暂停时间上限会记录 paused，并保留已提交任务。status 在同一执行主机上展示实际 job 状态。Worker 子工具通过 SDK 保持同一进程组并继承租约，不另开失去管理的 session。
 
 代码层的独立 evaluator 是另一阶段与另一组冻结命令/输出。生产环境若需要对抗性隔离，应使用独立 UID、容器或主机及只读 reference；本版本的角色标签不提供该隔离。
 

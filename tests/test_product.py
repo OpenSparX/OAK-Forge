@@ -45,6 +45,9 @@ class TempTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def tearDown(self):
+        # Registered Kernel closers must run before deleting a NAS workspace;
+        # NFS retains unlinked open lock files as .nfs entries.
+        self.doCleanups()
         self.temp.cleanup()
 
     def plan(self, stages):

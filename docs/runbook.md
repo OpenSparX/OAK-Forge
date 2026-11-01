@@ -1,0 +1,37 @@
+# 运行手册
+
+## 日常定位顺序
+
+1. `status --workspace ...`：工作流结果、coordinator 记录/存活及实际 jobs。
+2. `jobs --root .../runtime status`：找到 stage 对应 job ID。
+3. `jobs ... tail JOB_ID`：读 Worker 输出；必要时查看 runner.log。
+4. 使用 SDK 的阶段查看 `commands/COMMAND_ID/{request,receipt}.json` 和两个日志流。
+5. 核对 `receipts/STAGE.json`、输入/输出哈希，再决定恢复动作。
+
+| 状态或错误 | 含义 | 处理 |
+|---|---|---|
+| execution_ready false | 当前主机缺少 Linux 执行前提 | 换到固定 Linux 执行器；doctor 不探测远端 |
+| workspace already frozen | 已有不可变计划 | 同一 workspace run 恢复，或新建 workspace |
+| pinned input / Skill drift | 冻结后输入改变 | 保留旧记录，新候选重新冻结 |
+| waiting_resources | 请求的合作资源尚未释放 | 检查同锁使用者，保留排队证据 |
+| failed | 工具失败或执行器异常 | 查看退出码和 stderr，不只看最后一行 |
+| rejected | 独立评测不达标 | 分析差异，进入新一轮修复 |
+| orphaned / interrupted | runner/child 归属或执行结果不确定 | 先核实外部效果，不自动重放 |
+| paused | coordinator 本次时间上限到达 | jobs 可继续；同一 workspace run 接管调度 |
+| completed + accepted null | 未配置独立验收合同 | 可报告流程完成，不能报告质量验收通过 |
+
+## 主机与资源
+
+同一个 workspace 固定到初始化主机，不直接挂载到另一台机器继续写 SQLite。所有争用同一物理资源的任务使用同一个绝对锁文件。网络文件系统上依赖合作式 flock、SQLite DELETE/FULL 和目录 fsync，不能据此宣称分布式 exactly-once。
+
+coordinator 与 job 分离。聊天或 SSH 断开不停止 detached 进程；主机重启会改变进程身份，需重新接管并判断不确定状态。通过 systemd/容器管理器运行时，应由部署者明确 stop/restart 对整个进程组的影响；不要假定进程管理器只停止聊天客户端。
+
+## 外部服务与凭据
+
+Router 仅从 OAK_FORGE_API_KEY 环境读取凭据，默认只发送阶段摘要/状态，真实厂商调用需要用户配置模型名。状态不变时不重复调模型。API 调用预算先占额再发请求，崩溃不抹去已花预算。
+
+不要在 argv、版本化 manifest 或日志中放凭据。工程 Agent 的凭据与 Router 分别配置。恢复后台 Router 时需要重新提供环境；框架不会在磁盘上保留 Key。
+
+## 交付给同事
+
+给出产品版本、项目源码/配置、workspace 位置、固定执行主机、资源锁约定、阶段 handoff、候选/制品 SHA、验收回执、外部工具依赖及未验证范围。模型、SDK 和内部 Skill 库通过各自的授权渠道接入，不打进框架仓库。

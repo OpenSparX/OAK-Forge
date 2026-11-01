@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — 2026-11-01
+
+- Productize the model-independent Agent framework on codex/agent-framework-product.
+- Add project initialization, five-role CPU fixtures, Worker SDK, durable tool receipts, doctor and structured handoffs.
+- Persist coordinator pause/lifecycle state, validate gate bounds early, and protect framework state from Worker output overlap.
+- Add detailed colleague/Agent/Worker onboarding and installed-package smoke checks.
+- Remove model-specific implementations and metric details from this branch. The old 0.1.x native reference was a pre-repair base file mislabeled as C2; it is not a dependency or verified model implementation of this framework release. Earlier tags remain unchanged.
+
 ## 0.1.1 — 2026-11-01
 
 - Fix cancellation arriving during bootstrap: persist and verify a process/spec-bound abort receipt so the job is classified as cancelled.

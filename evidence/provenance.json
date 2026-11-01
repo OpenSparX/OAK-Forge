@@ -53,16 +53,8 @@
     "Do not inherit cloud API keys into Workers",
     "Daemon wait thread reaps detached supervisors while client lives",
     "Generalized workflow, Skill, routing, artifact and CLI layers are new product code",
-    "v0.1.1: durable bootstrap cancellation receipt and supervisor classification"
+    "v0.1.1: durable bootstrap cancellation receipt and supervisor classification",
+    "0.2.0: project scaffold, Worker SDK, handoff and operator onboarding; remove model-specific references."
   ],
-  "native_reference": [
-    {
-      "file": "references/gemma3-v81/qnn_runner_c2.cpp",
-      "sha256": "00b337e8795361b6ea597dc88eee69dcc80fc4062742e1e94546d441b17ff581"
-    },
-    {
-      "file": "references/gemma3-v81/tagged_cache.cpp",
-      "sha256": "6c08194c65b0817b342123f6dd94e877bdf90b1d0e3173ffd73075338e7743c8"
-    }
-  ]
+  "product_scope": "Model-independent Agent framework. Model-specific code and assets are excluded from this branch."
 }
