@@ -33,7 +33,7 @@ def main():
         if proc.returncode != expected:
             raise AssertionError({"argv": argv, "returncode": proc.returncode,
                                   "stdout": proc.stdout, "stderr": proc.stderr})
-        return json.loads(proc.stdout)
+        return json.loads(proc.stdout or proc.stderr)
     with validation_directory() as temporary:
         root = Path(temporary)
         project, workspace = root / "project with space", root / "run"

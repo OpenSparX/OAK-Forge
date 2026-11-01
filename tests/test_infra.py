@@ -31,6 +31,11 @@ class InfraTests(unittest.TestCase):
                     time.sleep(.05)
             finally:
                 kernel.close()
+        result = self._outcome.result
+        if any(test is self for test, _ in result.errors + result.failures):
+            self.temp._finalizer.detach()
+            print('Infra test workspace retained: '+str(self.root),file=sys.stderr)
+            return
         self.temp.cleanup()
 
     def edit(self, name, mutate):
@@ -134,7 +139,7 @@ class InfraTests(unittest.TestCase):
         self.edit('tools.json',lambda t:t.update(evaluate={'argv':['{python}',str(script)],'inputs':[{'path':'final.py'}]}))
         campaign=Campaign.create(self.project,self.root/'campaign')
         result=campaign.run(timeout_s=300)
-        self.assertEqual(result['category'],'E_FINAL_ACCEPTANCE')
+        self.assertEqual(result.get('category'),'E_FINAL_ACCEPTANCE',result)
         self.assertEqual(campaign.budget()['candidates_used'],1)
         self.assertNotIn('measurements',campaign.context()['state'])
         with self.assertRaises(ValueError):
