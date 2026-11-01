@@ -20,6 +20,8 @@ class InfraTests(unittest.TestCase):
         self.project = self.root / 'project'
 
     def tearDown(self):
+        # Never let GC delete a live workspace if teardown itself is interrupted.
+        self.temp._finalizer.detach()
         # Wait for terminal supervisors before removing an NFS workspace.
         for path in self.root.glob('campaign/candidates/*/runtime/config.json'):
             kernel = Kernel(str(path.parent))
