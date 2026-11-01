@@ -12,3 +12,5 @@
 迁移：v0.2 五角色 CPU 项目改用 `init PATH --template cpu-fixture`。原有底层 workflow/Worker SDK 接口保留。冻结运行期间不要原地升级框架或移动输入路径；另建环境/工作区。
 
 边界：不随包分发模型、SDK、设备资产或具体 Gemma 实现；QAIRT 接口仍需项目脚本。协调器不生成源码；编程能力来自接入的真实 Agent。角色不构成 OS 隔离。此版本的发布测试为 CPU/进程协议验证，不宣称新的设备性能或通用 SOTA。
+
+发布验证：Python 3.10/3.12/3.13 的 CI 已通过 54 项单元/集成、8 项进程故障及 13 项上手检查；NEW 的独立 NAS 安装上手检查也通过。额外 NAS 全量重跑的超时/I/O 阻塞保留为未通过记录，见 [验证回执](../evidence/release-validation.json) 与 [恢复边界](recovery.md)。

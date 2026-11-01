@@ -22,4 +22,3 @@
 NEW 上一次额外 NAS 全量验证出现长期 openat 阻塞，测试进程及 supervisor 被观察为 D 态。该轮未计为通过；取消和 SIGTERM 已请求，未完成现场保留。已通过的 Linux CI 与独立 NAS 上手流程分别记录于 evidence/release-validation.json。
 
 进程处于不可中断的内核 I/O 时，Python 的调度预算、job 超时及信号不能保证立即生效。输入核验也可能在实际 Worker 启动前阻塞。存储恢复与主机监督属于部署前提；不要因控制器超时就删除工作区或重放远端操作。失败测试目录保留，只有成功且所有 owned supervisor 已退出才清理。
-
