@@ -1,236 +1,161 @@
 # OAK-Forge
 
-**面向工程优化任务的 Agent 框架：让探索、执行、测量、审查和交付成为可恢复的工作流。**
+**面向推理加速、算子开发和编译部署的 Agent 框架。**
 
-OAK-Forge 将本项目表现最好的 Agent 工程流程产品化：灵活的编程 Worker、本地 Skill 知识、持久任务运行时，以及独立验收。可接入推理加速、算子优化、编译部署和一般软件工程任务。具体模型、SDK、算子实现和设备资产由项目接入。
+OAK-Forge 将领域 Skill、可接入编程 Agent 的 Worker、持久执行与独立验收组成一条优化闭环。任务输入是工作负载、目标加速器、数值/状态合同和资源预算；输出是带证据的候选实现、验收回执与可复核的经验草稿。
 
-**版本：0.2.0，工程预览。产品分支：`codex/agent-framework-product`。** 本分支只交付框架、通用 Skill、示例和文档。历史实验为设计提供依据；框架没有跨模型的 SOTA 排名证据，任务效果由配置的独立评测决定。
+v0.3.0 以 C2 的持久运行时为底座，吸收 A 的编程探索能力与 B 的领域知识、合同和诊断方法。首个领域适配接口面向 **Qualcomm QAIRT / HTP V81**；SA8397 是首个目标接入方向，真实 SoC、SDK 和板端运行时身份必须由项目确认。框架不包含特定模型、厂商 SDK、设备固件或已编译模型资产。
 
-## 1. 交付能力
+这是工程预览版。发布验证覆盖 CPU 协议、安装和进程故障恢复；历史 A/B/C 结果不等于本版本已完成设备基准，也不能据此宣称通用 SOTA。
 
-| 能力 | 实现 | 使用入口 |
+## 解决哪些任务
+
+| 任务类型 | 工作重点 | 需要交付的证据 |
 |---|---|---|
-| 工程 Agent 接入 | 注册的前台命令 Worker、JSON 交接文件、Python SDK | `context`、`oak_forge.worker` |
-| 多角色协作 | Planner → Engineer → Reviewer → Evaluator → Archiver，可自定义 DAG | `init`、`plan` |
-| Skill 知识 | 显式本地目录发现、内容哈希、漂移检测 | `skills` |
-| 持久执行 | 独立 supervisor、进程身份、事件/消息、重复提交去重 | `run --detach`、`jobs` |
-| 资源调度 | 同一执行主机上的协作式资源锁 | manifest `resources` |
-| 可选模型 Router | 有界快照，从满足依赖的阶段中选择下一步 | `run --model` |
-| 独立验收 | 冻结阈值、独立评测阶段、缺失/非有限测量拒收 | stage `acceptance` |
-| 工具证据与恢复 | stdout/stderr/returncode 落盘，成功显式复用，不确定结果停止重放 | SDK `command` |
-| 制品交付 | SHA256 内容存储、独立 producer lineage | `archive`、`ArtifactStore` |
+| `inference_acceleration` | 导出适配、量化、图优化、状态与推理链路 | 参考一致性、状态合同、实际放置、端到端性能 |
+| `operator_development` | 算子实现、融合、布局、分块与访存优化 | 边界 shape、误差、算子性能及图级收益 |
+| `compiler_deployment` | 编译参数、上下文生成、运行时兼容与部署 | 构建日志/产物身份、实际设备加载、正确性与性能 |
 
-Worker 可以是普通程序，也可以是你配置的编程 Agent。角色名称不代表自动创建了多个 LLM。内置示例用确定性 CPU 程序展示协议，真实 Agent 的选择和凭据由接入者配置。
+这三类任务共享数值、状态、平台和测量约束。无状态算子的 `state_exact` 表示明确验证了无隐藏状态/副作用，不是填入一个未经验证的 true。
+
+## 架构与迭代
 
 ```mermaid
-flowchart LR
-  User[用户 / 工程负责人] --> Control[控制面 / 冻结计划]
-  Router[可选模型 Router] --> Control
-  Control --> Runtime[持久任务 / 资源租约]
-  Skills[本地 Skill 快照] --> Worker[工程 / 审查 Worker]
-  Runtime --> Worker
-  Control --> Inbox[上下文 / 取消消息]
-  Inbox --> Worker
-  Worker --> Evidence[工具回执 / 候选制品]
-  Evidence --> Evaluator[独立 Evaluator]
-  Evaluator --> Result[接受 / 拒收 / 归档]
-  Worker --> Events[持久事件]
-  Events --> Control
+flowchart TD
+  T[领域任务与冻结合同] --> S[Skill 适用性路由]
+  S --> C[持久 Campaign 控制器]
+  C --> W[领域 Worker: 编程 / 编译 / 部署 / 验证]
+  W --> R[执行运行时: 租约 / 消息 / 回执 / 恢复]
+  R --> P[公开数值与性能门槛]
+  P -->|公开失败 + 已注册策略 + 剩余预算| C
+  P -->|公开通过| E[独立终验]
+  E -->|通过| D[候选证据与经验草稿]
+  E -->|失败| H[保留现场并复核]
 ```
 
-## 2. 环境与安装
+默认阶段：`inventory → reference → profile → hypothesis → implement → compile → deploy → public_quality → public_performance → evaluate`。编译部署任务省略 `implement`。平台清点和两项公开验证之后均有框架门槛。
 
-- Python **3.10+**，运行时无第三方 Python 依赖。
-- **Linux** 执行器使用 `/proc`、`flock`、PID 身份与 pidfd。macOS 可初始化项目、冻结计划、导出交接文件和比较测量；执行请放在 Linux。
-- workspace 与资源锁由同一固定主机管理。NAS 可存放 workspace，但不是多主机分布式数据库。
-- CPU 示例不需要 GPU、设备、SDK、模型或 API Key。
+- **探索层（A）**：实际编程 Agent 在注册 Worker 内提出和实现方案；假设包含技术、参数和可证伪的目标。框架不假定所有 Agent CLI 使用同一参数协议。
+- **知识层（B）**：按任务/平台元数据选择 Skill，按阶段注入上下文；先固定合同、找首个偏差，再优化。缺少适用性元数据的旧 Skill 进入待核对队列。
+- **执行层（C2）**：冻结输入和工具身份、持久 job、独占资源、控制/观察消息、命令回执与重启恢复。关闭聊天后，已启动的 Linux coordinator/Worker 可以继续执行。
+- **评测层**：开发集反馈可驱动已注册的下一候选；独立终验结果不会进入自动调参。验收门槛、目标和参考资产跨候选保持固定。
 
-在 Linux 上获取本分支：
+Campaign 当前执行预注册的候选策略，遇到合格的公开失败类型再选择下一项。**协调器本身不生成源码，也不自动发明新策略**；新策略由工程师或外部编程 Agent 通过 `infra propose` 注册。已有可选 LLM Router 只在底层 workflow 中选择已注册阶段，不应被描述为自主研发系统。
+
+## 安装与首次运行
+
+运行要求：Linux、Python 3.10+、可用 `/proc` 和可靠 POSIX 锁；运行时无第三方 Python 依赖。macOS 可安装、生成项目和查看计划，执行任务需转到 Linux。请使用当前产品分支或 Release 包：
 
 ```bash
-git clone --branch codex/agent-framework-product --single-branch \
-  git@github.com:OpenSparX/OAK-Forge.git
+git clone --branch codex/agent-framework-product git@github.com:OpenSparX/OAK-Forge.git
 cd OAK-Forge
 python3 -m venv .venv
-.venv/bin/python -m pip install .
-export PATH="$PWD/.venv/bin:$PATH"
-oak-forge --version
+. .venv/bin/activate
+python -m pip install .
 oak-forge doctor
 ```
 
-预期版本为 `0.2.0`，Linux 上 `doctor` 返回 `execution_ready: true`。它只检查本地 API 前提，不连接设备或模型服务。若系统缺少 `venv/ensurepip`，使用团队已经配置好的 Python 虚拟环境安装即可。
-
-也可从 [Releases](https://github.com/OpenSparX/OAK-Forge/releases) 下载 `oak_forge-0.2.0-py3-none-any.whl`，在自己的虚拟环境中执行 `python -m pip install /path/to/the-wheel.whl`。wheel 自带项目模板和三个通用 Skill。
-
-## 3. 第一次完整运行
-
-以下命令始终在**同一台 Linux 执行主机**执行，使用全新的目录：
+先跑 **CPU 协议样例**，无需模型、GPU、ADB 或 API Key：
 
 ```bash
-export FORGE_PROJECT=/tmp/forge-team
-export FORGE_WORKSPACE=/tmp/forge-team-run-001
-oak-forge init "$FORGE_PROJECT"
-oak-forge plan "$FORGE_PROJECT/workflow.json" --workspace "$FORGE_WORKSPACE"
-oak-forge context --workspace "$FORGE_WORKSPACE" --stage engineer \
-  --output "$FORGE_PROJECT/engineer-handoff.json"
-oak-forge run --workspace "$FORGE_WORKSPACE"
-oak-forge status --workspace "$FORGE_WORKSPACE"
+oak-forge init ./operator-demo --kind operator_development --fixture
+oak-forge infra plan --project ./operator-demo
+oak-forge infra start --project ./operator-demo --campaign ./operator-run
+oak-forge infra run --campaign ./operator-run
+oak-forge infra status --campaign ./operator-run
+oak-forge infra context --campaign ./operator-run
 ```
 
-`init` 和 `plan` 不覆盖已有项目或冻结计划。预期最终结果包含：
+预期：`baseline` 在公开数值门槛失败，`repair-numerics` 通过，Campaign 返回 `completed`、`accepted: true`。两个候选及其失败/成功证据均保留。样例使用整数运算和 CPU Python 计时，只验证工作协议；final 的 CPU 性能值沿用公开计时，不构成独立硬件性能评测。
+
+## 接入真实推理 Infra 项目
+
+```bash
+oak-forge init ./my-infra --kind inference_acceleration
+oak-forge infra plan --project ./my-infra
+```
+
+默认生成 QAIRT/V81 模板，未配置字段会阻止 `infra start`，不会猜测设备、SDK 或命令。
+
+| 项目文件 | 配置内容 |
+|---|---|
+| `task.json` | 实际目标/SDK、工作负载/精度/IO 合同、资产身份清单、测量口径、固定验收阈值、候选与时间预算 |
+| `tools.json` | 各阶段前台命令、工具输入、生成产物、资源租约 |
+| `hypotheses.json` | 初始候选及允许使用公开失败反馈触发的候选 |
+| `project.json` | 本地 Skill 根目录、外部 Skill 的适用性元数据映射、资源锁配置 |
+| `AGENT_TASK.md` | 给接手 Agent 的领域任务说明 |
+
+真实项目需要 `workload`、`reference`、`io_contract` 三类资产清单。清单中应列出实际文件 SHA、输入/输出/状态及数据集身份；外部模型/SDK 大文件由项目管理，不进框架仓库。工具脚本及它依赖的静态文件须列入 `inputs`；候选生成的源码/二进制须列入阶段 `outputs`，框架才会验证其不可变身份。
+
+框架冻结已列出的文件，不递归验证资产清单内部引用。项目 Worker 必须核对清单中的每个实际文件，并将验证证据写入阶段输出。详细字段和输出协议见 [领域合同](docs/infra-contract.md) 与 [V81 接入](docs/npu-adapter.md)。
+
+配置完成后：
+
+```bash
+oak-forge infra start --project ./my-infra --campaign ./run-001
+oak-forge infra run --campaign ./run-001 --detach
+oak-forge infra status --campaign ./run-001
+# 在具体候选中获取本阶段的冻结上下文
+oak-forge context --workspace ./run-001/candidates/baseline --stage implement
+```
+
+后台回执只表示 coordinator 已启动。主机、进程监督和存储仍需项目保障；本框架不提供跨主机高可用或真实 NPU 抢占。重启时在原路径运行 `infra run`；已完成阶段不重放，未知外部效果先复核。
+
+新增公开失败修复策略示例：
 
 ```json
-{"status":"completed","accepted":true,"stages":{
-  "plan":"passed","engineer":"passed","review":"passed",
-  "evaluate":"passed","archive":"passed"
-}}
+{
+  "id": "layout-v2",
+  "hypothesis": "减少布局转换，保持同一误差与状态合同",
+  "technique": "layout_fusion",
+  "parameters": {"tile_size": 64},
+  "on_failure": ["E_PERFORMANCE"]
+}
 ```
-
-示例计算一组整数的平方和：工程 Worker 生成候选，Reviewer 检查结构和样例覆盖，独立 Evaluator 使用另一种实现计算参考答案，最后归档。它验证协作协议，**不执行真实模型推理，也不调用 LLM**。
-
-再次执行同一个 `run` 会校验已有回执，不重放成功任务。要验证拒收，在另一个新项目中将 `settings.json` 的 `method` 改为 `broken`，然后再 `plan/run`：Evaluator 拒收，`archive` 保持 `pending`，命令退出码为 1。具体操作见 [上手教程](docs/quickstart.md)。
-
-## 4. 项目与运行目录
-
-```text
-project/
-├── workflow.json       # 角色、依赖、命令、资源、验收门槛
-├── settings.json       # 示例候选策略，真实任务可换成自己的配置
-├── worker.py           # 五角色的确定性示例，可替换工程 Worker
-├── AGENT_TASK.md       # 编程 Agent 的输入输出任务说明
-└── skills/             # 随包 Skill 快照，可接入自己的 Skill 库
-
-workspace/
-├── workflow.json       # 展开路径后冻结的计划
-├── freeze.json         # 计划 SHA256
-├── coordinator.json    # coordinator 状态与进程身份
-├── result.json         # running/paused/completed/needs_review
-├── receipts/           # 阶段输出、哈希、验收结果
-├── decisions/          # 可选模型 Router 的占额与决策
-├── runtime/
-│   ├── state.sqlite    # 任务、事件、消息、版本和制品登记
-│   └── jobs/JOB_ID/
-│       ├── output.log
-│       ├── runner.log
-│       └── commands/   # SDK 细分命令的请求、日志与回执
-└── cas/                # 示例归档的内容与独立执行 lineage
-```
-
-`result.json`、`workflow.json`、`freeze.json`、coordinator 文件及 `runtime/receipts/decisions` 是框架状态，不能声明为 Worker 输出目标。
-
-## 5. 接入自己的编程 Agent
-
-1. 明确目标、允许读取的文件、候选输出格式与独立验收合同。
-2. 编写一个**前台运行**的 adapter，调用你已经配置好的编程 Agent，等待完成并写出声明的输出。
-3. 替换 `engineer.argv`；把 adapter、任务文件和需要固定的源码加入 `inputs`，把依赖加入 `needs`。
-4. 调整完项目再冻结到新 workspace。已冻结的源码、Skill 和阈值不能原地修改。
-5. 让 Reviewer/Evaluator 检查候选。修复进入新 workspace，保留旧拒收结果。
-
-Worker SDK 的最小接口：
-
-```python
-from oak_forge.worker import WorkerContext
-
-ctx = WorkerContext.from_environment()
-ctx.observe({"phase": "engineering_started"})
-# 替换为项目实际支持的 CLI。工具必须前台运行。
-receipt = ctx.command("compile", ["/absolute/path/to/tool", "--config", "project.json"])
-ctx.output("build_receipt", {"command_receipt": receipt["receipt_path"]})
-```
-
-输出 ID 和格式由项目定义，示例字典不会自动成为合格候选。`ctx.command` 先保存命令请求、两个日志流、退出码和哈希，再传播失败。重用成功回执要显式设 `reuse_success=True`；失败或结果不确定的命令不会自动重跑。候选文件仍需独立声明和核验。
-
-[Worker 指南](docs/worker-guide.md) 提供完整协议、租约继承与消息处理；[Agent 接手指南](docs/agent-guide.md) 可直接交给另一个 Agent；[命令 Worker 示例](examples/command_worker.py) 展示现有 CLI 包装方法。框架不绑定具体编程 Agent 厂商。
-
-## 6. 后台运行与接管
 
 ```bash
-oak-forge run --workspace "$FORGE_WORKSPACE" --detach
-oak-forge status --workspace "$FORGE_WORKSPACE"
-oak-forge jobs --root "$FORGE_WORKSPACE/runtime" status
-oak-forge jobs --root "$FORGE_WORKSPACE/runtime" events
+oak-forge infra propose --campaign ./run-001 --file ./proposal.json
+oak-forge infra run --campaign ./run-001
 ```
 
-`--detach` 启动独立 coordinator；它和 job supervisor 不依附当前聊天或终端。启动回执只表示进程已启动，最终以状态和验收回执为准。coordinator 退出后，已提交任务继续；再次在固定主机执行同一 `run`，校验并恢复调度。
+参数不得覆盖命令、目标、参考、预算或验收。公开数值/状态/性能失败可匹配策略；编译/部署错误、失联和未知效果需要诊断，不盲目切换优化策略。终验失败后该 Campaign 关闭自动调参，不能通过 `propose` 用终验数据修复。新的独立评测需要重新设计且保留历史结果。
 
-`--timeout` 限制 coordinator 本次循环，到时记录 `paused`，不取消已有任务；stage 的 `timeout_s` 限制实际 job 执行。两者不是累计研究时间/费用预算。主机重启后的服务拉起由自己的进程管理器配置。
+## Skill 库
 
-## 7. 运行中观察、消息与取消
+内置六个可迁移 Skill：
 
-用 `jobs status` 找到实际 `JOB_ID` 后执行：
+| Skill | 用途 |
+|---|---|
+| `npu-inference` | 推理链路、参考基线、状态与放置 |
+| `operator-engineering` | 算子合同、实现空间、微基准和集成 |
+| `inference-profiling` | 瓶颈、计时/内存口径、性能假设 |
+| `numerical-validation` | 首个偏差定位、完整输出和状态比较 |
+| `qairt-v81-workflow` | 实际平台/SDK、编译产物、板端部署 |
+| `experiment-recovery` | 外部效果确认、分阶段恢复和归档身份 |
 
-```bash
-oak-forge jobs --root "$FORGE_WORKSPACE/runtime" tail JOB_ID
-oak-forge jobs --root "$FORGE_WORKSPACE/runtime" steer JOB_ID \
-  --message-id context-001 --payload '{"note":"请在下一个安全边界检查当前进展"}'
-oak-forge jobs --root "$FORGE_WORKSPACE/runtime" cancel JOB_ID \
-  --message-id cancel-001 --reason "本次候选停止"
-```
+这些方法提炼自本地领域经验；完整私有 Skill 库及特定模型配方不随产品分发。每个 Skill 的 `oak-skill.json` 声明任务、平台、阶段和所需上下文。可通过 `project.json.skill_roots` 接本地库；不能修改旧库时，用 `skill_metadata` 按 Skill 名映射项目内 sidecar。名称重复会报错。正文、元数据及显式 resources 均纳入冻结 SHA。
 
-状态和消息不必等 Worker 的一次编译/推理结束。`steer` 是持久消息，Worker 显式读取并确认；不会自动修改 argv、代码或阈值。消息 ID 去重，不同内容复用 ID 会拒绝。host cancel 仅处理确认归属的进程组，远端设备任务需要自己的生命周期协议。
+Skill 命中只表示知识适用性，不证明 SDK 兼容性或设备执行。历史 FP16/AR32、SoC 或模型 shape 不成为框架默认值。经验仅写成 `experience.json` 草稿，须经人工或独立评审才可沉淀为 Skill。
 
-## 8. Skill、资源和独立验收
+## 验收、证据与边界
 
-```bash
-oak-forge skills
-oak-forge skills /path/to/team/skill-library
-```
+- 数值、状态、实际加速器覆盖、延迟和内存五项为必需门槛；项目可加任务专属指标。
+- 测量必须绑定冻结协议 SHA 和 `target_device` / `cpu_protocol_fixture` 范围。真实测量还要附工作区内原始证据文件及 SHA，并进入阶段回执。
+- 验收器必须检查实际候选和放置/输出，不能只根据进程退出码填写布尔值。框架校验合同与证据身份，不独立证明测量诚实。
+- 独立 evaluator 是独立阶段/命令。需要对抗性保密时，项目另行配置独立账户、设备或服务；同一 OS 用户的目录不构成安全隔离。
+- Candidate outcome 进入内容寻址归档；原始日志、制品和独立评测回执保留于工作区。需整体迁移时连同工作区与已冻结输入保留，绝对路径不能随意移动。
+- `accepted_candidate` 表示本次遇到的首个满足固定约束的候选，不代表已穷举全局最优。优化质量取决于实际编程 Worker、Skill 和测量系统。
 
-在 `skill_roots` 填入实际目录。冻结时记录路径和完整内容哈希，恢复时检查漂移。框架不自动执行 Skill 脚本，也不将其内容当作新授权。
+## 文档与开发
 
-多个任务争用同一设备、GPU 或传输链路时，引用同一组绝对资源锁路径。独立阶段通过 `max_parallel` 并行，所需资源仍互斥；仅同一固定主机上的合作进程受此机制约束。
-
-验收门槛属于独立 Evaluator，例如：
-
-```json
-{"gates": {
-  "correctness": {"min": 0.99},
-  "state_exact": {"equals": true},
-  "latency_ms": {"max": 100.0}
-}}
-```
-
-真实评测工具需要产生同名测量。退出码 0、文件存在和 Worker 自报完成不能代替验收。冻结前检查无效阈值；缺字段、NaN/Inf 或不达标会拒收。角色标签划分职责；对抗性隔离需独立 UID、容器或主机。
-
-## 9. 可选云端 Router
-
-默认调度无需 API。需要模型选择下一阶段时：
-
-```bash
-read -rs OAK_FORGE_API_KEY
-export OAK_FORGE_API_KEY
-oak-forge run --workspace "$FORGE_WORKSPACE" --model YOUR_AVAILABLE_MODEL --detach
-unset OAK_FORGE_API_KEY
-```
-
-默认地址 `https://api.deepseek.com`，可用 `--base-url` 指定其他 HTTPS Chat Completions 兼容服务；模型名应与账号可用列表一致。Key 不保存到计划或决策回执，也不继承给 Worker。编程 Agent 的其他凭据通过它自己的受控配置提供。
-
-每次只发送有界 ready 阶段摘要与状态，不发送源码、日志、Skill 正文或模型文件。调用前持久占额，默认最多 20 次；没有新 ready 阶段时不重复调用。Router 只能选择宿主允许的阶段，不能修改命令、依赖或验收。真实的自主编程能力由接入的工程 Worker 提供。
-
-## 10. 测试、打包与交付
+[同事快速上手](docs/quickstart.md) · [接手 Agent](docs/agent-guide.md) · [Worker SDK](docs/worker-guide.md) · [领域合同](docs/infra-contract.md) · [运行时架构](docs/architecture.md) · [故障恢复](docs/recovery.md) · [实验溯源](docs/experiments.md) · [版本说明](docs/release-notes-v0.3.0.md)
 
 ```bash
 python -m unittest discover -s tests -p 'test_*.py' -v
-python tests/runtime_fault_suite.py --work-root /tmp/forge-faults
+python tests/runtime_fault_suite.py --work-root /path/to/fresh-faults
 python scripts/verify_onboarding.py
 python scripts/release_check.py
-python -m pip install build
 python -m build
 ```
 
-进程与恢复检查需要 Linux，使用 CPU 子进程与合成资源锁，不访问 GPU、ADB 或模型服务。CI 在 Python 3.10/3.12/3.13 上测试，并验证从安装包完成初始化、验收、拒收和恢复。wheel 与源码包通过 GitHub Release 交付。
-
-## 11. 文档地图与边界
-
-| 场景 | 文档 |
-|---|---|
-| 第一次运行、验证成功与失败 | [上手教程](docs/quickstart.md) |
-| 另一个 Agent 接手任务 | [Agent 接手指南](docs/agent-guide.md) |
-| 实现 Worker / 接编程 Agent | [Worker 协议与 SDK](docs/worker-guide.md) |
-| 编写 manifest 与门槛 | [工作流合同](docs/workflow.md) |
-| 部署、日志、错误分类与恢复 | [运行手册](docs/runbook.md)、[恢复语义](docs/recovery.md) |
-| 理解控制面、执行面和消息 | [架构](docs/architecture.md) |
-| 接设备与工具链 | [设备接入](docs/npu-adapter.md) |
-| 历史经验和证据范围 | [实验依据](docs/experiments.md)、[版本记录](CHANGELOG.md) |
-
-当前是固定 Linux 主机上的协作式框架。SQLite DELETE/FULL 和 fsync 的持久性取决于文件系统；没有分布式 exactly-once、恶意同 UID 隔离、远端 NPU 抢占/接管或脱离编程 Worker 的自主研发保证。模型与 SDK 不属于此产品分支。组织使用许可见 [LICENSE](LICENSE)。
+v0.2 的通用五角色 CPU 样例保留为 `oak-forge init PATH --template cpu-fixture`；原有底层 `plan/run/context/jobs` 接口继续可用。`init` 默认语义已改为领域项目。发布包为内部工程预览，使用与分发范围见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE.md)。

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "applies_to": {
+    "kind": [
+      "inference_acceleration",
+      "operator_development",
+      "compiler_deployment"
+    ]
+  },
+  "phases": [
+    "inventory",
+    "reference",
+    "profile",
+    "hypothesis",
+    "implement",
+    "compile",
+    "deploy",
+    "public_quality",
+    "public_performance",
+    "evaluate"
+  ],
+  "requires": [],
+  "resources": []
+}

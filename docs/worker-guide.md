@@ -40,3 +40,7 @@ ctx.output("build_receipt", {"command_receipt": receipt["receipt_path"]})
 候选写到指定位置，Evaluator 保留独立实现。执行新源码前创建下一轮冻结计划。Router Key 不继承给 Worker；外部编程 Agent 使用自己的受控授权配置，不把凭据写入 argv 或 manifest。
 
 Python 以外的工具可由 `examples/command_worker.py --command-id NAME -- TOOL ARG...` 包装。它只保存回执，不生成候选测量，也不将退出 0 变成质量通过。
+
+## v0.3 领域 Worker
+
+在领域项目中，`ctx.handoff()` 提供当前阶段及 infra 任务/假设信息（也可用 CLI context）。阶段输出 ID、argv 占位符、原始测量证据和终验约束见 [领域合同](infra-contract.md)。编程阶段生成源码，后续阶段消费其已登记输出；外部工具需要完整上下游身份校验。

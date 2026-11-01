@@ -19,3 +19,5 @@ metrics into claims that a new release has been benchmarked on the device.
 Do not commit credentials, private host paths, model/SDK binaries, full private
 Skill libraries or experiment directories. Keep new adapter settings explicit.
 Skills supply task knowledge; they do not grant execution permissions.
+
+For domain changes preserve fixed task/reference/acceptance identities across candidates. Only framework-validated public development feedback may drive automatic selection. Never auto-tune on final evaluation. Keep CPU fixtures explicitly labeled and Skill applicability metadata in sync between root skills and packaged data.

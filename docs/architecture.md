@@ -1,10 +1,15 @@
+> v0.3.0 在本运行时上增加 inference Infra Campaign：任务/平台合同、Skill 适用性、公开反馈候选迭代与独立终验。见 [领域合同](infra-contract.md)。底层运行时保持 C2 的进程、租约和证据设计。
+
 # 架构与执行边界
 
 控制面负责目标、候选、可选模型决策与工程 Worker；执行面负责不可变任务、设备资源和事实记录。任务身份独立于 LLM 会话。当前 Router 可以选择已注册任务，新的代码与策略仍由外部工程 Worker 或负责人形成新 manifest。
 
 | 模块 | 职责 | 实现 |
 |---|---|---|
-| Project | 初始化可运行的五角色项目、任务说明与 Skill 快照 | `oak_forge.project` |
+| Infra project | 三类领域任务、目标/参考/测量合同和注册阶段 | `oak_forge.infra` |
+| Campaign | 冻结任务、预算、公开反馈候选迭代、终验停止与经验草稿 | `oak_forge.campaign` |
+| Skill applicability | 按声明元数据选择、排除或要求核对，冻结 sidecar/resources | `oak_forge.catalog` |
+| Legacy fixture | 显式 v0.2 五角色 CPU 示例 | `oak_forge.project` |
 | Worker SDK | 接入当前注册任务、命令证据、消息与声明输出 | `oak_forge.worker` |
 | Workflow | 冻结 DAG、输入/Skill 哈希、阶段回执与评测合同 | `oak_forge.workflow` |
 | Router | 从 ready 集合选阶段；每次使用有界快照 | `oak_forge.router` |

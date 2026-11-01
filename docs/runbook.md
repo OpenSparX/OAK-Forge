@@ -1,3 +1,5 @@
+> v0.3.0 默认使用领域 Campaign，见 [领域合同](infra-contract.md)。本文描述底层 workflow 接口；旧五角色项目须用 `init PATH --template cpu-fixture` 生成。
+
 # 运行手册
 
 ## 日常定位顺序
@@ -15,7 +17,7 @@
 | pinned input / Skill drift | 冻结后输入改变 | 保留旧记录，新候选重新冻结 |
 | waiting_resources | 请求的合作资源尚未释放 | 检查同锁使用者，保留排队证据 |
 | failed | 工具失败或执行器异常 | 查看退出码和 stderr，不只看最后一行 |
-| rejected | 独立评测不达标 | 分析差异，进入新一轮修复 |
+| rejected | 独立评测不达标 | 保留失败；不把独立终验作为自动调参反馈 |
 | orphaned / interrupted | runner/child 归属或执行结果不确定 | 先核实外部效果，不自动重放 |
 | paused | coordinator 本次时间上限到达 | jobs 可继续；同一 workspace run 接管调度 |
 | completed + accepted null | 未配置独立验收合同 | 可报告流程完成，不能报告质量验收通过 |

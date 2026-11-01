@@ -31,8 +31,10 @@ def main():
             errors.append([str(relative), "credential_pattern"])
         if path != Path(__file__).resolve() and any(value in raw for value in private_paths):
             errors.append([str(relative), "private_host_path"])
-    for path in (root / "skills").glob("*/SKILL.md"):
-        bundled = root / "src/oak_forge/data/skills" / path.parent.name / path.name
+    for path in (root / "skills").rglob("*"):
+        if not path.is_file():
+            continue
+        bundled = root / "src/oak_forge/data/skills" / path.relative_to(root / "skills")
         if not bundled.exists() or path.read_bytes() != bundled.read_bytes():
             errors.append([str(path.relative_to(root)), "bundled_skill_drift"])
     for path in [root / "README.md", root / "NOTICE.md", *sorted((root / "docs").glob("*.md"))]:

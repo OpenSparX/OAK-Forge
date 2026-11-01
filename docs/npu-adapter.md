@@ -1,21 +1,30 @@
-# 接入设备与真实模型
+# Qualcomm V81 接入接口
 
-首版把任务运行在固定 Linux 执行主机上；可以通过 SSH 安装和运行，不要求把 SSH Key 或服务器地址写进产品仓库。依赖 SDK、模型的工具由项目注册为 Worker 命令。
+首个领域接口针对 QAIRT/HTP V81。框架提供任务合同、适用性路由、平台身份门槛、租约和测量证据验证；实际 SDK 调用、编译器 flags、模型导出、设备 runner 和 profiler 由项目接入。当前没有可开箱运行所有 V81 模型的后端。
 
-先用明确的 adb 路径和 serial 读取设备信息：
+## 接入步骤
 
-```bash
-oak-forge probe --adb /absolute/path/to/adb --serial YOUR_SERIAL --output /data/forge/device-probe.json
+1. `oak-forge init PATH` 生成 V81 模板。`connection_label: SA8397` 是提示；用真实探测填 soc_model、SDK 和后端版本。
+2. 提供工作负载、参考和 IO/状态清单，绑定公开/终验数据及每文件 SHA。核对准备端、量化端、编译端和 native 的相同 token/position/layout/精度语义。
+3. 注册 inventory/reference/profile/hypothesis/implement/compile/deploy/public_quality/public_performance/evaluate 前台脚本。编译部署任务省略 implement。命令用参数数组，不猜测特定 SDK flags。
+4. inventory 输出实际 backend、soc_model、sdk_version、htp_arch、backend_version，以及 scope/protocol/evidence。框架要求身份与冻结目标一致；版本相等只是当前模板的保守门槛，不是厂商兼容性证明。需要异版本组合时先建立新的平台适配与验证合同。
+5. reference 建立等价路径；profile 收集原始 trace/放置；实现与编译输出需绑定源码/产物身份；部署使用新 staging，板端逐文件核验。
+6. public_quality 检查完整所需输出和状态边界；public_performance 按固定预热、重复与计时范围采样；evaluate 采用独立实现/数据，产生 [领域测量协议](infra-contract.md) 所需字段。
+
+## 资源与进程
+
+`project.json.resources` 定义运行时锁路径；`tools.json.PHASE.resources` 引用资源名。示意：
+
+```json
+{"resources": {"board-v81": "/path/to/shared-locks/board-v81.lock"}}
 ```
 
-这只是只读 inventory，会保留命令的 stdout/stderr/returncode。芯片销售名、连接昵称和 `ro.soc.model` 可能不同。HTP 代际、SDK 兼容性、实际 accelerator placement 还需来自编译与执行 profile。不要把连接昵称当作实际 SKU 或 accelerator 版本。
+把 deploy、板测、清理等所有可能干扰同一设备的操作纳入同一个锁。资源锁路径需在所有协调实例间一致。训练/编译确需 GPU 时显式注册所需设备；框架测试不会申请真实 GPU/ADB。
 
-资源建议配置 `board`、`adb_transport`、`adb_control`、`adb_sync`、`gpu0`、`cpu_build`、`nas_transfer`。共享真实资源的所有合作 workspace 应引用同一锁文件。声明 `adb_control` 或 `adb_sync` 必须同时声明 `board`，runtime 会加入 transport 锁。归档传输和性能采样应避免竞争同一设备/总线。
+已有 `probe --adb PATH --serial SERIAL --output FILE` 可记录基础探测，但不足以证明整条 QAIRT/V81 链路兼容。设备重连、NPU native 作业生命周期、后台 board runner 和电源管理需要项目额外证据；host timeout 不能证明板端已停。
 
-Worker 可以是 Python、C++ 二进制、模型导出工具或外部工程 Agent 的 CLI。配置 argv 数组、超时、资源和输入哈希；不把任意字符串交给隐式 shell。编程 Worker 的新代码应作为下一轮的输入重新冻结，而不是覆盖正在评测的源码。
+## 经验适用范围
 
-建议把真实任务拆成：inventory → FP parity → export → compile → deploy → public diagnostics → freeze → independent evaluate → archive。数值或状态异常先定位，停止盲目重复量化、编译和板测。
+方法可迁移：先验证数值/状态合同；沿 adapted → prepared → quantized → compiled → native 找首个偏差；隔离编译缓存；收集每文件 SHA；分开报告 native、host 和服务端延迟；RSS 不等于 DSP 内存。
 
-使用自己的模型、编译器和原生执行工具作为 Worker 接入。框架不分发特定模型的 runner、权重、tokenizer 或 SDK。
-
-独立评测至少应确认：相同 tokenizer/IDs/position/mask/KV，完整 logits 数值，分段状态边界，功能保持，容量与越界，所有 decoder 和完整 lm_head 实际 HTP 执行。native TTFT、冷初始化和端到端文本链路分别报告；进程 RSS 不能推导 DSP 总内存。
+不可直接推广：某个模型的 KV 布局、某个 SDK flags、FP16/AR32 配方、SoC 数字或历史 V68/V81 记录。`qairt-v81-workflow` 命中后仍要查本地 SDK 文档和实际设备。历史 Gemma 实验资产不进入本仓库。

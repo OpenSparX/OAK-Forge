@@ -1,3 +1,7 @@
+# v0.3.0
+
+Inference Infra task contracts, Skill applicability and bounded durable optimization campaigns. Default init now creates a QAIRT/V81 domain project. See docs/release-notes-v0.3.0.md.
+
 # Changelog
 
 ## 0.2.0 — 2026-11-01

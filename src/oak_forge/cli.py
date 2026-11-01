@@ -22,8 +22,26 @@ def main():
     parser = argparse.ArgumentParser(prog="oak-forge")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
-    project = commands.add_parser("init", help="create a model-independent Agent team project")
+    project = commands.add_parser("init", help="create an inference Infra task project")
     project.add_argument("directory")
+    project.add_argument("--kind", choices=["inference_acceleration", "operator_development", "compiler_deployment"], default="inference_acceleration")
+    project.add_argument("--fixture", action="store_true", help="CPU-only domain protocol fixture")
+    project.add_argument("--template", choices=["cpu-fixture"], help="explicit legacy v0.2 five-role fixture")
+    domain = commands.add_parser("infra", help="domain planning and bounded optimization campaigns")
+    operations = domain.add_subparsers(dest="operation", required=True)
+    domain_plan = operations.add_parser("plan")
+    domain_plan.add_argument("--project", required=True)
+    start = operations.add_parser("start")
+    start.add_argument("--project", required=True)
+    start.add_argument("--campaign", required=True)
+    for operation in ["run", "status", "context", "propose"]:
+        op = operations.add_parser(operation)
+        op.add_argument("--campaign", required=True)
+        if operation == "propose":
+            op.add_argument("--file", required=True)
+        if operation == "run":
+            op.add_argument("--timeout", type=float, default=86400)
+            op.add_argument("--detach", action="store_true")
     commands.add_parser("doctor", help="inspect local execution prerequisites without network/device access")
     plan = commands.add_parser("plan", help="freeze workflow, input and Skill hashes")
     plan.add_argument("manifest")
@@ -59,8 +77,38 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "init":
-            from .project import initialize
-            result = initialize(args.directory)
+            if args.template:
+                from .project import initialize
+                result = initialize(args.directory)
+            else:
+                from .infra import create_project
+                result = create_project(args.directory, args.kind, args.fixture)
+        elif args.command == "infra":
+            from .campaign import Campaign
+            if args.operation == "plan":
+                from .infra import planning_report
+                result = planning_report(args.project)
+            elif args.operation == "start":
+                result = Campaign.create(args.project, args.campaign).snapshot()
+            else:
+                campaign = Campaign(args.campaign)
+                if args.operation == "status":
+                    result = campaign.snapshot()
+                elif args.operation == "context":
+                    result = campaign.context()
+                elif args.operation == "propose":
+                    result = campaign.propose(read(args.file))
+                elif args.detach:
+                    if sys.platform != "linux":
+                        raise ValueError("campaign execution requires Linux")
+                    command = [sys.executable, "-m", "oak_forge", "infra", "run", "--campaign", str(campaign.root),
+                               "--timeout", str(args.timeout)]
+                    with (campaign.root / "coordinator.log").open("ab", buffering=0) as output:
+                        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+                                                start_new_session=True, close_fds=True)
+                    result = {"coordinator_started": True, "pid": proc.pid, "campaign": str(campaign.root)}
+                else:
+                    result = campaign.run(timeout_s=args.timeout)
         elif args.command == "doctor":
             from .doctor import inspect
             result = inspect()

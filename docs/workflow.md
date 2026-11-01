@@ -1,3 +1,5 @@
+> v0.3.0 默认使用领域 Campaign，见 [领域合同](infra-contract.md)。本文描述底层 workflow 接口；旧五角色项目须用 `init PATH --template cpu-fixture` 生成。
+
 # 工作流合同
 
 manifest 是 JSON，`schema_version` 为 1，`stages` 为非空数组。参考可直接运行的 `examples/cpu-demo.json`。

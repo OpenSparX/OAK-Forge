@@ -6,6 +6,22 @@ import subprocess
 import sys
 import tempfile
 import time
+import shutil
+from contextlib import contextmanager
+
+
+@contextmanager
+def validation_directory():
+    root = Path(tempfile.mkdtemp(prefix="forge-onboarding-"))
+    try:
+        yield str(root)
+    except BaseException:
+        # Detached supervisors may still be running after an assertion or CLI
+        # timeout. Preserve their entire workspace instead of deleting evidence.
+        print("onboarding workspace retained: " + str(root), file=sys.stderr)
+        raise
+    else:
+        shutil.rmtree(root)
 
 
 def main():
@@ -13,17 +29,17 @@ def main():
         raise SystemExit("onboarding execution requires Linux")
     prefix = [sys.executable, "-m", "oak_forge"]
     def command(*argv, expected=0):
-        proc = subprocess.run(prefix + list(argv), capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(prefix + list(argv), capture_output=True, text=True, timeout=300)
         if proc.returncode != expected:
             raise AssertionError({"argv": argv, "returncode": proc.returncode,
                                   "stdout": proc.stdout, "stderr": proc.stderr})
         return json.loads(proc.stdout)
-    with tempfile.TemporaryDirectory(prefix="forge-onboarding-") as temporary:
+    with validation_directory() as temporary:
         root = Path(temporary)
         project, workspace = root / "project with space", root / "run"
         assert command("doctor")["execution_ready"]
-        assert len(command("skills")) == 3
-        command("init", str(project))
+        assert len(command("skills")) == 6
+        command("init", str(project), "--template", "cpu-fixture")
         command("plan", str(project / "workflow.json"), "--workspace", str(workspace))
         handoff = root / "handoff.json"
         command("context", "--workspace", str(workspace), "--stage", "engineer", "--output", str(handoff))
@@ -35,7 +51,7 @@ def main():
         assert sum(e["kind"] == "job.started" for e in before) == sum(e["kind"] == "job.started" for e in after) == 5
         assert not command("status", "--workspace", str(workspace))["coordinator"]["alive"]
         bad_project, bad_workspace = root / "bad-project", root / "bad-run"
-        command("init", str(bad_project))
+        command("init", str(bad_project), "--template", "cpu-fixture")
         path = bad_project / "settings.json"
         settings = json.loads(path.read_text()); settings["method"] = "broken"
         path.write_text(json.dumps(settings))
@@ -45,7 +61,20 @@ def main():
         # A terminal job receipt precedes supervisor process teardown. Wait for
         # owned identities to exit before removing temporary NAS directories.
         from oak_forge.runtime.kernel import Kernel, alive
-        for workspace in (workspace, bad_workspace):
+        domain = root / "infra project"
+        campaign = root / "campaign"
+        command("init", str(domain), "--fixture", "--kind", "operator_development")
+        assert command("infra", "plan", "--project", str(domain))["ready"]
+        command("infra", "start", "--project", str(domain), "--campaign", str(campaign))
+        assert command("infra", "run", "--campaign", str(campaign))["accepted_candidate"] == "repair-numerics"
+        assert command("infra", "run", "--campaign", str(campaign))["accepted"]
+        assert command("infra", "status", "--campaign", str(campaign))["budget"]["candidates_used"] == 2
+        assert "skills" in command("infra", "context", "--campaign", str(campaign))
+        real = root / "real"
+        command("init", str(real))
+        assert not command("infra", "plan", "--project", str(real))["ready"]
+        command("infra", "start", "--project", str(real), "--campaign", str(root / "blocked"), expected=2)
+        for workspace in (workspace, bad_workspace, *sorted((campaign / "candidates").iterdir())):
             kernel = Kernel(str(workspace / "runtime"))
             try:
                 deadline = time.monotonic() + 15
@@ -57,7 +86,8 @@ def main():
             finally:
                 kernel.close()
     print(json.dumps({"pass": True, "checks": ["installed_templates", "project_paths_with_spaces", "handoff_export",
-        "five_role_acceptance", "resume_no_replay", "coordinator_identity", "bad_candidate_rejected", "archive_blocked"],
+        "five_role_acceptance", "resume_no_replay", "coordinator_identity", "bad_candidate_rejected", "archive_blocked",
+        "domain_plan", "public_repair_loop", "domain_resume", "domain_handoff", "unconfigured_platform_blocked"],
         "scope": "CPU fixtures; no model, GPU, ADB or provider API"}))
 
 

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "method": "Distilled portable engineering methods; full private library, model recipes and host paths excluded. Hashes identify reviewed local source documents, not redistributed content.",
+  "sources": [
+    {
+      "source_name": "qnn-edge-quant-expert",
+      "sha256": "65b697223103ecb103332ad7a24cc0d28c615e89d9eb7e6f69a35c3e86b32e57"
+    },
+    {
+      "source_name": "q35-accuracy-debug",
+      "sha256": "53a5dbf4ad84898d722bd4e9eb9626f3414b2eb3462c9444a6f4a580ae9ea0de"
+    },
+    {
+      "source_name": "q35-stage3-compile",
+      "sha256": "794d9d2893f5759c3c6e4d4be8c034a4d257c967e9ea68a8e1c403ba3fe51cde"
+    },
+    {
+      "source_name": "q35-board-deploy",
+      "sha256": "90bfd3deb6ec514b2a44e86960c0d358bbed1b76a8a2c61b0f541397d1837bb4"
+    }
+  ],
+  "derived_skills": [
+    "npu-inference",
+    "numerical-validation",
+    "operator-engineering",
+    "inference-profiling",
+    "qairt-v81-workflow",
+    "experiment-recovery"
+  ]
+}

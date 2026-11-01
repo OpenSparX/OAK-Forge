@@ -29,7 +29,7 @@ class OnboardingTests(TempCase):
         plan = json.loads(Path(result["manifest"]).read_text())
         self.assertEqual(len(plan["stages"]), 5)
         self.assertTrue((self.root / "project/worker.py").is_file())
-        self.assertEqual(len(list((self.root / "project/skills").glob("*/SKILL.md"))), 3)
+        self.assertEqual(len(list((self.root / "project/skills").glob("*/SKILL.md"))), 6)
         with self.assertRaises(ValueError):
             initialize(self.root / "project")
 
@@ -39,7 +39,7 @@ class OnboardingTests(TempCase):
         context = flow.context("engineer")
         self.assertEqual(context["workflow_sha256"], flow.plan_sha)
         self.assertEqual(context["stage"]["role"], "engineer")
-        self.assertEqual(len(context["skills"]), 3)
+        self.assertEqual(len(context["skills"]), 6)
         self.assertEqual(context["upstream_receipts"]["plan"]["status"], "not_available")
         with self.assertRaises(ValueError):
             flow.context("unknown")

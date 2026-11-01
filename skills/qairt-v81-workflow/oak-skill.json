@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "applies_to": {
+    "kind": [
+      "inference_acceleration",
+      "operator_development",
+      "compiler_deployment"
+    ],
+    "target.backend": [
+      "qairt-htp"
+    ],
+    "target.htp_arch": [
+      "V81"
+    ]
+  },
+  "phases": [
+    "inventory",
+    "reference",
+    "compile",
+    "deploy",
+    "public_quality"
+  ],
+  "requires": [
+    "target.soc_model",
+    "target.sdk_version"
+  ],
+  "resources": []
+}
