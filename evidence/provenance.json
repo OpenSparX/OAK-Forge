@@ -52,7 +52,8 @@
     "Reject dot path identifiers",
     "Do not inherit cloud API keys into Workers",
     "Daemon wait thread reaps detached supervisors while client lives",
-    "Generalized workflow, Skill, routing, artifact and CLI layers are new product code"
+    "Generalized workflow, Skill, routing, artifact and CLI layers are new product code",
+    "v0.1.1: durable bootstrap cancellation receipt and supervisor classification"
   ],
   "native_reference": [
     {

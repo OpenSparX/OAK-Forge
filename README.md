@@ -4,7 +4,7 @@
 
 OAK-Forge 是面向 NPU 推理加速与算子工程的 Agent 工作流框架。它将灵活的工程 Worker、可校验的 Skill 知识和持久执行底座结合起来。名字中的 Forge 指反复编译、测量和验证的工程过程。
 
-**版本：0.1.0，工程预览。** Python 3.10+；执行器支持 Linux；运行时无第三方 Python 依赖。macOS 可做计划、Skill 检索和验收比较，执行任务请放到 Linux 主机。
+**版本：0.1.1，工程预览。** Python 3.10+；执行器支持 Linux；运行时无第三方 Python 依赖。macOS 可做计划、Skill 检索和验收比较，执行任务请放到 Linux 主机。
 
 ## 五分钟运行
 

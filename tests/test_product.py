@@ -117,6 +117,26 @@ class ArtifactTests(TempTests):
 
 
 class PlanTests(TempTests):
+    def test_cancelled_bootstrap_writes_bound_abort_receipt(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from oak_forge.runtime.kernel import execute, RuntimeErrorCode
+        identity = {"pid": 100, "starttime": 200, "boot_id": "fixture-boot"}
+        directory = self.root / "jobs" / "cancel-bootstrap"
+        directory.mkdir(parents=True)
+        (directory / "go.json").write_text(json.dumps({"spec_sha": "frozen-sha", "child": identity}))
+        row = {"status": "running", "spec_sha": "frozen-sha", "current_revision": True,
+               "current_attempt": "attempt", "spec": {"attempt_id": "attempt"},
+               "data": {"cancel_requested": {"message_id": "cancel"}}}
+        fake = SimpleNamespace(root=self.root, status=lambda _: row)
+        with patch("oak_forge.runtime.kernel.Kernel", return_value=fake), patch("oak_forge.runtime.kernel.owner", return_value=identity):
+            with self.assertRaises(RuntimeErrorCode) as raised:
+                execute(str(self.root), "cancel-bootstrap")
+        self.assertEqual(raised.exception.code, "cancelled_before_exec")
+        aborted = json.loads((directory / "exec-aborted.json").read_text())
+        self.assertEqual(aborted["spec_sha"], "frozen-sha")
+        self.assertEqual(aborted["child"], identity)
+
     def test_unconfigured_template_rejected(self):
         with self.assertRaises(ValueError):
             validate({"schema_version": 1, "template": True, "stages": [{"id": "one", "argv": ["true"]}]})

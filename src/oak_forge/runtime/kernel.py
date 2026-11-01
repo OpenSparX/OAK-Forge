@@ -824,7 +824,18 @@ class Kernel:
                         time.sleep(0.15)
                     code = child.wait()
                     if code != 0 and outcome == "succeeded":
-                        outcome = "failed"
+                        # Cancellation can reach the bootstrap before exec. In
+                        # that case it exits between supervisor polls; bind its
+                        # durable abort to this spec and process before calling
+                        # the terminal state cancelled rather than failed.
+                        aborted = read_json(directory / "exec-aborted.json", {})
+                        cancelled_before_exec = (
+                            aborted.get("reason") == "cancelled_before_exec"
+                            and aborted.get("spec_sha") == row["spec_sha"]
+                            and all(aborted.get("child", {}).get(k) == child_owner[k]
+                                    for k in ("pid", "starttime", "boot_id"))
+                            and self._cancelled(job_id))
+                        outcome = "cancelled" if cancelled_before_exec else "failed"
                     output.flush()
                     os.fsync(output.fileno())
                     self._finish(job_id, outcome, {"exit_code": code})
@@ -863,6 +874,8 @@ def execute(root: str, job_id: str) -> None:
             or row["current_attempt"] != row["spec"]["attempt_id"]):
         raise RuntimeErrorCode("stale_launch_authorization")
     if row["data"].get("cancel_requested"):
+        atomic_json(directory / "exec-aborted.json", {
+            "reason": "cancelled_before_exec", "spec_sha": row["spec_sha"], "child": actual})
         raise RuntimeErrorCode("cancelled_before_exec")
     affinity = row["spec"].get("cpu_affinity")
     if affinity is not None:

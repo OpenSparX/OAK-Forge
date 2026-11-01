@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 — 2026-11-01
+
+- Fix cancellation arriving during bootstrap: persist and verify a process/spec-bound abort receipt so the job is classified as cancelled.
+- Add a deterministic regression for the bootstrap abort and preserve the initial CI failure.
+
 ## 0.1.0 — 2026-11-01
 
 - Extract C2's Linux persistent job runtime into the installable `oak-forge` package.
