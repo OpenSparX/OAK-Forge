@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "template": true,
+  "name": "configure-your-npu-project",
+  "device_serial": "CONFIGURE_SERIAL",
+  "max_parallel": 1,
+  "skill_roots": ["/opt/your-skills"],
+  "resources": {
+    "board": "/data/forge-shared-locks/board.lock",
+    "adb_transport": "/data/forge-shared-locks/adb-transport.lock",
+    "adb_control": "/data/forge-shared-locks/adb-control.lock",
+    "cpu_build": "/data/forge-shared-locks/cpu-build.lock"
+  },
+  "stages": [
+    {
+      "id": "export", "role": "adapter", "summary": "Export a reference-verified model with explicit IO and state contracts",
+      "argv": ["{python}", "/opt/your-tools/export_model.py", "--output", "{workspace}/export.json"],
+      "inputs": [{"path": "/opt/your-tools/export_model.py"}, {"path": "/opt/your-tools/model-manifest.json"}],
+      "outputs": [{"id": "export", "path": "{workspace}/export.json"}], "timeout_s": 3600
+    },
+    {
+      "id": "compile", "role": "compiler", "needs": ["export"],
+      "argv": ["{python}", "/opt/your-tools/compile_context.py", "--export", "{workspace}/export.json", "--output", "{workspace}/compile.json"],
+      "inputs": [{"path": "/opt/your-tools/compile_context.py"}],
+      "outputs": [{"id": "compile", "path": "{workspace}/compile.json"}], "resources": ["cpu_build"], "timeout_s": 3600
+    },
+    {
+      "id": "deploy", "role": "deployer", "needs": ["compile"],
+      "argv": ["{python}", "/opt/your-tools/deploy.py", "--compile", "{workspace}/compile.json", "--output", "{workspace}/deploy.json"],
+      "inputs": [{"path": "/opt/your-tools/deploy.py"}],
+      "outputs": [{"id": "deploy", "path": "{workspace}/deploy.json"}], "resources": ["board", "adb_control"], "timeout_s": 600
+    },
+    {
+      "id": "evaluate", "role": "evaluator", "needs": ["deploy"],
+      "argv": ["{python}", "/opt/independent-evaluator/evaluate.py", "--deployment", "{workspace}/deploy.json", "--output", "{workspace}/measurements.json"],
+      "inputs": [{"path": "/opt/independent-evaluator/evaluate.py"}, {"path": "/opt/independent-evaluator/reference-manifest.json"}],
+      "outputs": [{"id": "measurements", "path": "{workspace}/measurements.json"}],
+      "resources": ["board", "adb_control"], "timeout_s": 7200,
+      "acceptance": {
+        "measurements": "{workspace}/measurements.json",
+        "contract": {"gates": {
+          "ppl_ratio": {"max": 1.05}, "top1_matches": {"min": 922},
+          "state_exact": {"equals": true}, "full_htp": {"equals": true},
+          "capacity_pass": {"equals": true}, "archive_complete": {"equals": true},
+          "cross_ppl_ratio": {"max": 1.05}, "cross_top1_matches": {"min": 15},
+          "functional_retained": {"min": 12}, "ttft_seconds": {"max": 5},
+          "decode_tokens_per_second": {"min": 5}, "process_tree_rss_bytes": {"max": 4294967296}
+        }}
+      }
+    }
+  ]
+}

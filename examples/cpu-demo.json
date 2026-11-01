@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "name": "synthetic-demo",
+  "max_parallel": 2,
+  "stages": [
+    {
+      "id": "prepare",
+      "role": "adapter",
+      "summary": "CPU synthetic orchestration demo: prepare",
+      "needs": [],
+      "argv": [
+        "{python}",
+        "-m",
+        "oak_forge.demo_worker",
+        "prepare",
+        "--workspace",
+        "{workspace}"
+      ],
+      "outputs": [
+        {
+          "id": "input",
+          "path": "{workspace}/input.json"
+        }
+      ],
+      "timeout_s": 30
+    },
+    {
+      "id": "execute",
+      "role": "engineer",
+      "summary": "CPU synthetic orchestration demo: execute",
+      "needs": [
+        "prepare"
+      ],
+      "argv": [
+        "{python}",
+        "-m",
+        "oak_forge.demo_worker",
+        "execute",
+        "--workspace",
+        "{workspace}"
+      ],
+      "outputs": [
+        {
+          "id": "output",
+          "path": "{workspace}/output.json"
+        }
+      ],
+      "timeout_s": 30
+    },
+    {
+      "id": "evaluate",
+      "role": "evaluator",
+      "summary": "CPU synthetic orchestration demo: evaluate",
+      "needs": [
+        "execute"
+      ],
+      "argv": [
+        "{python}",
+        "-m",
+        "oak_forge.demo_worker",
+        "evaluate",
+        "--workspace",
+        "{workspace}"
+      ],
+      "outputs": [
+        {
+          "id": "measurements",
+          "path": "{workspace}/measurements.json"
+        }
+      ],
+      "timeout_s": 30,
+      "acceptance": {
+        "measurements": "{workspace}/measurements.json",
+        "contract": {
+          "gates": {
+            "matches": {
+              "equals": 32
+            },
+            "count": {
+              "equals": 32
+            },
+            "synthetic": {
+              "equals": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "archive",
+      "role": "archiver",
+      "summary": "CPU synthetic orchestration demo: archive",
+      "needs": [
+        "evaluate"
+      ],
+      "argv": [
+        "{python}",
+        "-m",
+        "oak_forge.demo_worker",
+        "archive",
+        "--workspace",
+        "{workspace}"
+      ],
+      "outputs": [
+        {
+          "id": "archive",
+          "path": "{workspace}/archive.json"
+        }
+      ],
+      "timeout_s": 30
+    }
+  ]
+}

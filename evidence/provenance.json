@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "source": "OpenSparX A/B/C/C2 engineering experiments, 2026-10-31 to 2026-11-01",
+  "runtime": [
+    {
+      "source": "C2/runtime/npu_runtime/kernel.py",
+      "original_sha256": "4bf9a2fba21b31e9f9358e1c7740429416a3e0158a443ee8d5ffc9a85d232c52",
+      "changes": [
+        "namespace oak_forge.runtime",
+        "remove private device default",
+        "reject dot path identifiers"
+      ]
+    },
+    {
+      "source": "C2/runtime/npu_runtime/cli.py",
+      "original_sha256": "7063f0159c1510fdf8dc65f9f1ad7229b698784c0c53a0b63394ebccc94af0e2",
+      "changes": [
+        "namespace oak_forge.runtime",
+        "remove private device default"
+      ]
+    },
+    {
+      "source": "C2/runtime/npu_runtime/entry.py",
+      "original_sha256": "0506fb2f3c4b4914979f628b63035f1a20758d5b4a39c2bfa29b1df5acaca313",
+      "changes": [
+        "namespace oak_forge.runtime",
+        "remove private device default"
+      ]
+    },
+    {
+      "source": "C2/runtime/npu_runtime/__main__.py",
+      "original_sha256": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
+      "changes": [
+        "namespace oak_forge.runtime",
+        "remove private device default"
+      ]
+    },
+    {
+      "source": "C2/runtime/npu_runtime/__init__.py",
+      "original_sha256": "020012a9093bd9fce1ec3c0dd648137ee1e0adae74770267a43d644d43c63f16",
+      "changes": [
+        "namespace oak_forge.runtime",
+        "remove private device default"
+      ]
+    }
+  ],
+  "third_party_code_copied": false,
+  "note": "Packaging and generalization require their own verification; historical model acceptance does not certify this new release.",
+  "packaging_changes": [
+    "Namespace oak_forge.runtime and entry-point path",
+    "Remove private device serial default",
+    "Reject dot path identifiers",
+    "Do not inherit cloud API keys into Workers",
+    "Daemon wait thread reaps detached supervisors while client lives",
+    "Generalized workflow, Skill, routing, artifact and CLI layers are new product code"
+  ],
+  "native_reference": [
+    {
+      "file": "references/gemma3-v81/qnn_runner_c2.cpp",
+      "sha256": "00b337e8795361b6ea597dc88eee69dcc80fc4062742e1e94546d441b17ff581"
+    },
+    {
+      "file": "references/gemma3-v81/tagged_cache.cpp",
+      "sha256": "6c08194c65b0817b342123f6dd94e877bdf90b1d0e3173ffd73075338e7743c8"
+    }
+  ]
+}

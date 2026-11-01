@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oak-forge"
+version = "0.1.0"
+description = "Evidence-driven agent workflows for NPU inference and operator engineering"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Proprietary"}
+authors = [{name = "OpenSparX"}]
+dependencies = []
+classifiers = ["Development Status :: 3 - Alpha", "Operating System :: POSIX :: Linux", "Programming Language :: Python :: 3"]
+
+[project.scripts]
+oak-forge = "oak_forge.cli:main"
+
+[project.urls]
+Repository = "https://github.com/OpenSparX/OAK-Forge"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+oak_forge = ["data/**/*"]

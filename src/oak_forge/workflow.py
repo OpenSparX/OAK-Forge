@@ -1,0 +1,245 @@
+"""Pinned DAG, resumable receipts and independent evaluator contracts."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+from . import skills
+from .acceptance import check
+from .runtime.kernel import Kernel, RuntimeErrorCode, TERMINAL, atomic_json, digest, safe_name
+
+
+def expand(value, workspace: Path):
+    if isinstance(value, str):
+        return value.replace("{workspace}", str(workspace)).replace("{python}", sys.executable)
+    if isinstance(value, list):
+        return [expand(item, workspace) for item in value]
+    if isinstance(value, dict):
+        return {key: expand(item, workspace) for key, item in value.items()}
+    return value
+
+
+def validate(plan: dict) -> None:
+    if plan.get("template"):
+        raise ValueError("configure all template values and remove template: true before freezing")
+    if plan.get("schema_version") != 1:
+        raise ValueError("unsupported workflow schema")
+    stages = plan.get("stages")
+    if not isinstance(stages, list) or not stages:
+        raise ValueError("nonempty stages required")
+    ids = [safe_name(stage["id"], "stage") for stage in stages]
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate stage")
+    for stage in stages:
+        if len(stage["id"]) > 64:
+            raise ValueError("stage id exceeds 64 characters")
+        needs = stage.get("needs", [])
+        if not isinstance(needs, list) or any(n not in ids for n in needs):
+            raise ValueError("unknown dependency")
+        argv = stage.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(v, str) for v in argv):
+            raise ValueError("argv array required")
+        if "acceptance" in stage and stage.get("role") != "evaluator":
+            raise ValueError("acceptance must belong to an evaluator stage")
+        for output in stage.get("outputs", []):
+            safe_name(output["id"], "artifact")
+            if len(output["id"]) > 48:
+                raise ValueError("output id exceeds 48 characters")
+        if len({o["id"] for o in stage.get("outputs", [])}) != len(stage.get("outputs", [])):
+            raise ValueError("duplicate output id")
+    remaining, visited = {s["id"]: set(s.get("needs", [])) for s in stages}, set()
+    while remaining:
+        ready = {name for name, needs in remaining.items() if needs <= visited}
+        if not ready:
+            raise ValueError("workflow cycle")
+        visited |= ready
+        remaining = {name: needs for name, needs in remaining.items() if name not in ready}
+    parallel = plan.get("max_parallel", 1)
+    if type(parallel) is not int or not 1 <= parallel <= 16:
+        raise ValueError("max_parallel must be 1..16")
+    calls = plan.get("max_router_calls", 20)
+    if type(calls) is not int or not 1 <= calls <= 1000:
+        raise ValueError("max_router_calls must be 1..1000")
+
+
+class Workflow:
+    @classmethod
+    def create(cls, source: str | Path, workspace: str | Path):
+        source, workspace = Path(source).resolve(), Path(workspace).resolve()
+        plan = expand(json.loads(source.read_text()), workspace)
+        validate(plan)
+        workspace.mkdir(parents=True, exist_ok=True)
+        with (workspace / "setup.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            target = workspace / "workflow.json"
+            if target.exists():
+                raise ValueError("workspace already frozen; use run to resume or a new workspace")
+            plan["skill_snapshot"] = skills.inventory(plan.pop("skill_roots", []))
+            for stage in plan["stages"]:
+                stage.setdefault("cwd", str(workspace))
+                for item in stage.get("inputs", []):
+                    actual = digest(item["path"])
+                    if item.get("sha256") and item["sha256"] != actual:
+                        raise ValueError("input SHA mismatch")
+                    item["sha256"] = actual
+                for output in stage.get("outputs", []):
+                    path = Path(output["path"]).resolve()
+                    if not path.is_relative_to(workspace):
+                        raise ValueError("output must be inside workspace")
+                    output["path"] = str(path)
+                if "acceptance" in stage:
+                    if not Path(stage["acceptance"]["measurements"]).resolve().is_relative_to(workspace):
+                        raise ValueError("measurements must be inside workspace")
+                    # Validate the contract before any job is launched.
+                    check(stage["acceptance"]["contract"], {})
+            atomic_json(target, plan)
+            atomic_json(workspace / "freeze.json", {"workflow_sha256": digest(target)})
+        return cls(workspace)
+
+    def __init__(self, workspace: str | Path):
+        self.workspace = Path(workspace).resolve()
+        path = self.workspace / "workflow.json"
+        self.plan = json.loads(path.read_text())
+        self.plan_sha = digest(path)
+        if self.plan_sha != json.loads((self.workspace / "freeze.json").read_text())["workflow_sha256"]:
+            raise ValueError("frozen workflow drift")
+        validate(self.plan)
+        self.task = "flow-" + self.plan_sha[:20]
+        self.kernel = None
+
+    def _open(self):
+        if sys.platform != "linux":
+            raise ValueError("job execution requires Linux /proc; inspect and plan work on macOS")
+        if self.kernel is None:
+            self.kernel = Kernel.initialize(str(self.workspace / "runtime"),
+                                            self.plan.get("resources", {}),
+                                            self.plan.get("device_serial", "unspecified"))
+            artifacts = [{"path": str(self.workspace / "workflow.json"), "sha256": self.plan_sha}]
+            artifacts += [item for stage in self.plan["stages"] for item in stage.get("inputs", [])]
+            artifacts += [{"path": item["path"], "sha256": item["sha256"]}
+                          for item in self.plan.get("skill_snapshot", [])]
+            self.kernel.register_candidate(self.task, self.task, 1, {"artifacts": artifacts})
+        return self.kernel
+
+    def _pins(self):
+        if digest(self.workspace / "workflow.json") != self.plan_sha:
+            raise ValueError("frozen workflow drift")
+        skills.verify(self.plan.get("skill_snapshot", []))
+        for stage in self.plan["stages"]:
+            for item in stage.get("inputs", []):
+                if digest(item["path"]) != item["sha256"]:
+                    raise ValueError("pinned input drift: " + stage["id"])
+
+    def _job(self, stage):
+        return self.task + "-" + stage["id"]
+
+    def _receipt(self, stage, job):
+        path = self.workspace / "receipts" / (stage["id"] + ".json")
+        if path.exists():
+            receipt = json.loads(path.read_text())
+            if receipt["workflow_sha256"] != self.plan_sha or receipt["job_id"] != job["id"]:
+                raise ValueError("receipt identity drift")
+            for item in receipt["outputs"]:
+                if digest(item["path"]) != item["sha256"]:
+                    raise ValueError("published output drift")
+            return receipt
+        outputs = []
+        for item in stage.get("outputs", []):
+            output = Path(item["path"]).resolve()
+            if not output.is_relative_to(self.workspace) or not output.is_file():
+                raise ValueError("missing or escaped stage output")
+            outputs.append(self.kernel.artifact(job["id"], self._job(stage) + "-" + item["id"], str(output)))
+        acceptance = None
+        if "acceptance" in stage:
+            spec = stage["acceptance"]
+            measurement_path = str(Path(spec["measurements"]).resolve())
+            if measurement_path not in {item["path"] for item in outputs}:
+                raise ValueError("measurements must be a declared immutable output")
+            acceptance = check(spec["contract"], json.loads(Path(measurement_path).read_text()))
+        receipt = {"workflow_sha256": self.plan_sha, "job_id": job["id"],
+                   "outputs": outputs, "acceptance": acceptance,
+                   "passed": acceptance is None or acceptance["accepted"]}
+        atomic_json(path, receipt)
+        return receipt
+
+    def tick(self, router=None):
+        self._pins()
+        kernel = self._open()
+        kernel.reconcile()
+        jobs = {job["id"]: job for job in kernel.status()}
+        states, ready = {}, []
+        active, accepted = 0, []
+        for stage in self.plan["stages"]:
+            job = jobs.get(self._job(stage))
+            if job is None:
+                states[stage["id"]] = "pending"
+            elif job["status"] == "succeeded":
+                receipt = self._receipt(stage, job)
+                states[stage["id"]] = "passed" if receipt["passed"] else "rejected"
+                if receipt["acceptance"] is not None:
+                    accepted.append(receipt["passed"])
+            else:
+                states[stage["id"]] = job["status"]
+                active += job["status"] not in TERMINAL
+        bad = [name for name, state in states.items() if state in TERMINAL - {"succeeded"} or state in {"rejected", "orphaned"}]
+        if bad:
+            return {"status": "needs_review", "stages": states, "failed_stages": bad, "accepted": False}
+        if all(state == "passed" for state in states.values()):
+            return {"status": "completed", "stages": states, "accepted": all(accepted) if accepted else None}
+        for stage in self.plan["stages"]:
+            if states[stage["id"]] == "pending" and all(states[n] == "passed" for n in stage.get("needs", [])):
+                ready.append(stage)
+        slots = max(0, self.plan.get("max_parallel", 1) - active)
+        if ready and slots:
+            selected = [s["id"] for s in ready[:slots]]
+            if router is not None:
+                folder = self.workspace / "decisions"
+                folder.mkdir(exist_ok=True)
+                if len(list(folder.glob("*.json"))) >= self.plan.get("max_router_calls", 20):
+                    raise ValueError("router call budget exhausted")
+                # Persist a reservation before an external API call: crashes do
+                # not erase spent call budget. No transcript/key is retained.
+                attempt = folder / (str(time.time_ns()) + ".json")
+                atomic_json(attempt, {"status": "requested", "ready": [s["id"] for s in ready]})
+                selected, receipt = router.choose(ready, states)
+                atomic_json(attempt, {"status": "answered", **receipt})
+                if not selected:
+                    raise ValueError("router requested review")
+                selected = selected[:slots]
+            for stage in ready:
+                if stage["id"] not in selected:
+                    continue
+                kernel.submit({"job_id": self._job(stage), "task_id": self.task,
+                               "candidate_id": self.task, "revision": 1,
+                               "stage_id": stage["id"], "argv": stage["argv"],
+                               "cwd": stage["cwd"], "env": stage.get("env", {}),
+                               "resources": stage.get("resources", []),
+                               "timeout_s": stage.get("timeout_s", 7200)})
+                states[stage["id"]] = "queued"
+        return {"status": "running", "stages": states, "accepted": None}
+
+    def run(self, router=None, timeout_s=86400, interval=0.25):
+        if timeout_s <= 0 or interval <= 0:
+            raise ValueError("positive run timeout and interval required")
+        lock = (self.workspace / "coordinator.lock").open("a+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise ValueError("workflow coordinator already running") from None
+        with lock:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                try:
+                    result = self.tick(router)
+                except (ValueError, OSError, RuntimeErrorCode) as error:
+                    result = {"status": "needs_review", "reason": str(error), "accepted": False}
+                atomic_json(self.workspace / "result.json", result)
+                if result["status"] != "running":
+                    return result
+                time.sleep(interval)
+            return {"status": "paused", "reason": "controller time limit; running jobs are retained"}

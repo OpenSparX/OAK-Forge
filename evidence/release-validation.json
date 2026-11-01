@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "release": "0.1.0",
+  "kind": "product_packaging_validation_not_new_NPU_model_acceptance",
+  "recorded_utc": "2026-11-01T12:31:07.757152+00:00",
+  "runtime_dependencies": [],
+  "source_files_sha256": {
+    "src/oak_forge/__init__.py": "aef19fcffb4eb3fe5fced93f8a22a701180288acaf01de6c2e2e58115b9ec261",
+    "src/oak_forge/__main__.py": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
+    "src/oak_forge/acceptance.py": "da34f63f10b6e544e3eb3dec5493f8c4e7d8da52bc702f85dd9aa79c57479b61",
+    "src/oak_forge/artifacts.py": "5408200cf511619cbefd58adc5875c2e63e1b6255e75a38ef8fb8fd8a19ebea4",
+    "src/oak_forge/cli.py": "6472fc2190cb143243fff9465b8a31fc1ac03339502850c5b7beba5bf88f7261",
+    "src/oak_forge/data/demo.json": "7adece5a08991ffc8bb7785b9fea5d421e9b44f9882bad1fc3448d7b03b6bf35",
+    "src/oak_forge/data/skills/experiment-recovery/SKILL.md": "286742e708613c0c77ed6c0566f232a22664559347772ba5bd962aed155b72b2",
+    "src/oak_forge/data/skills/npu-inference/SKILL.md": "a15632f3944d8f989d0dd7deefda77ac7fd376af4b559ef36cc1c44f8df68759",
+    "src/oak_forge/data/skills/numerical-validation/SKILL.md": "84492f1ef4e2448365c744733c47e188b0f3f59359bbfaa19874cca37c4e7022",
+    "src/oak_forge/demo_worker.py": "792302f07630103401e47c1861e1eeb86412a8b422f2bdc20be5ee5bb5cfd733",
+    "src/oak_forge/platform.py": "482034d4f8f7920b24814eeb1801e01a967d7279a29de4b679be45ebc1565688",
+    "src/oak_forge/router.py": "fb428e7bb034ae64eff63078b2b95e6910aa5de5cece28b2529d6556ba431941",
+    "src/oak_forge/runtime/__init__.py": "020012a9093bd9fce1ec3c0dd648137ee1e0adae74770267a43d644d43c63f16",
+    "src/oak_forge/runtime/__main__.py": "6d8b7d7846a845059d7a3107143f11131f63c5511d669b44085b15ec5e3d2279",
+    "src/oak_forge/runtime/cli.py": "89d503923c0aca3a63acf05ee1f75c41b3b323f69d31d790380b0d4ef50c6e8f",
+    "src/oak_forge/runtime/entry.py": "23a7f8190dd37fe58a8eb387825e323e7c5ce95fc41a8083d2c88aa0042f73d3",
+    "src/oak_forge/runtime/kernel.py": "43c4e72301f522f877aed03f97a6a82e91baefb2cca80ae74258ee2aceb42f68",
+    "src/oak_forge/skills.py": "d6f453b3a9cd829a0998bd7b4c497f2b463d38c28a96d5d784e0d1aca3abbf1f",
+    "src/oak_forge/workflow.py": "0af319ededb589273ffe565355009ba8bdecb6a32b67ed2cf1eecbd77b2cf3af",
+    "tests/runtime_fault_suite.py": "ed9b89601a4d95fb9be1a41fffa7eced4b86f5f868d1118ad724b58d2ef1c925",
+    "tests/test_product.py": "4a0f1cbefce32d4bc53769ea8d4ca5d46de1237aa51aa49edd090de8ce85e8ca",
+    "scripts/release_check.py": "bd73d1982dd4e71a265a2df0e89c5996f450f6acad61ccb4728d4f091e505c77",
+    "references/gemma3-v81/README.md": "494cbdd78cae9fbfd26fbb17e2698e28ee2289d1372eab8816fb2c4014e97081",
+    "references/gemma3-v81/build.py": "a4013398e1f09a8e7d16c05968d4836bfef4d9d1d87bc1046ecd90362d5f21f6",
+    "references/gemma3-v81/qnn_runner_c2.cpp": "00b337e8795361b6ea597dc88eee69dcc80fc4062742e1e94546d441b17ff581",
+    "references/gemma3-v81/tagged_cache.cpp": "6c08194c65b0817b342123f6dd94e877bdf90b1d0e3173ffd73075338e7743c8"
+  },
+  "results": {
+    "macOS_python_3_13": {
+      "unit_tests_total": 26,
+      "passed": 21,
+      "Linux_only_skipped": 5,
+      "skill_validations": 3
+    },
+    "Linux_python_3_10": {
+      "isolated_wheel_install": true,
+      "installed_wheel_unit_tests_passed": 26,
+      "real_process_fault_tests_passed": 8,
+      "detached_cpu_demo": "completed_accepted",
+      "runtime_source_payload_matches_wheel": true,
+      "server_GPU_compute_devices_used": 0,
+      "board_NPU_jobs": 0
+    },
+    "native_reference_CPU": {
+      "compile_pass": true,
+      "requires_external_QNN_type_headers": true,
+      "tagged_step_checks": 11429,
+      "plans": 26,
+      "policies": 2,
+      "heads_checked": 256,
+      "NPU_numerical_proof": false
+    },
+    "release_content_scan": "PASS",
+    "new_external_LLM_calls": 0
+  },
+  "preserved_packaging_failures": [
+    {
+      "attempt": "initial fault suite",
+      "reason": "cleanup helper expected per-job liveness keys in a list snapshot",
+      "repair": "inspect each recorded process identity directly"
+    },
+    {
+      "attempt": "second fault suite",
+      "reason": "short sleep fixture completed before running-state poll observed it",
+      "repair": "explicit release gates preserve the required live-process interval"
+    },
+    {
+      "attempt": "reference build",
+      "reason": "tagged native test depends on original include filename and QNN SDK type headers",
+      "repair": "change include filename only and require explicit external SDK headers"
+    },
+    {
+      "attempt": "system venv bootstrap",
+      "reason": "execution host lacks bundled ensurepip",
+      "repair": "isolated no-pip venv bootstrapped from trusted Python-bundled pip wheel; no global packages changed"
+    }
+  ],
+  "limits": [
+    "CPU synthetic and process tests do not establish fresh NPU model acceptance",
+    "GitHub-hosted matrix configured; validation above was recorded before publication",
+    "Full execution logs retained in internal validation workspace; public summary contains no host paths or credentials"
+  ]
+}
