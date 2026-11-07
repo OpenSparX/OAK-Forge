@@ -50,7 +50,8 @@ class Router:
         # Fresh bounded context each decision: no growing chat transcript, file
         # contents, command argv, log tail or credentials sent to the provider.
         body = {"ready": [{"id": s["id"], "role": s.get("role", "worker"),
-                           "summary": s.get("summary", "")[:500]} for s in ready],
+                           "summary": s.get("summary", "")[:500],
+                           **({"advances": s["advances"]} if "advances" in s else {})} for s in ready],
                 "status": status}
         snapshot = json.dumps(body, ensure_ascii=False)
         if len(snapshot.encode()) > 32000:

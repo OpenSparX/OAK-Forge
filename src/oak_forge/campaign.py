@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import time
 
-from . import catalog, infra
+from . import catalog, goal, infra
 from .artifacts import ArtifactStore
 from .infra_gate import assess
 from .runtime.kernel import atomic_json, digest, owner, alive
@@ -25,11 +25,17 @@ class Campaign:
         value = infra.load_project(project)
         if value["issues"]:
             raise ValueError("; ".join(value["issues"]))
+        goal_path = value["project"].get("goal_contract")
+        binding = goal.bind(value["root"] / goal_path) if goal_path is not None else None
         for proposal in value["hypotheses"]:
             infra.validate_proposal(proposal)
+            if binding:
+                goal.validate_advances(binding["contract"], proposal.get("advances"))
         if not value["hypotheses"] or len({p["id"] for p in value["hypotheses"]}) != len(value["hypotheses"]):
             raise ValueError("nonempty unique hypotheses required")
         root = Path(directory).resolve()
+        if binding and Path(binding["path"]).resolve().is_relative_to(root):
+            raise ValueError("active goal contract must be outside the campaign")
         root.mkdir(parents=True, exist_ok=False)
         pins = value["project_pins"] + catalog.pins(value["selection"]["selected"])
         tools = value["tools"]
@@ -52,6 +58,8 @@ class Campaign:
         frozen = {"schema_version": 1, "created_at": time.time(), "project_root": str(value["root"]),
                   "task": value["task"], "tools": tools, "resources": value["project"].get("resources", {}),
                   "selection": value["selection"], "pins": pins}
+        if binding:
+            frozen["goal_binding"] = binding
         atomic_json(root / "campaign.json", frozen)
         atomic_json(root / "freeze.json", {"campaign_sha256": digest(root / "campaign.json")})
         atomic_json(root / "registry.json", {"proposals": value["hypotheses"]})
@@ -62,6 +70,7 @@ class Campaign:
         self.root = Path(directory).resolve()
         self.frozen = read(self.root / "campaign.json")
         self.identity = read(self.root / "freeze.json")["campaign_sha256"]
+        self.goal_binding = self.frozen.get("goal_binding")
         self.verify()
 
     def verify(self):
@@ -78,6 +87,11 @@ class Campaign:
         result = read(self.root / "result.json") if (self.root / "result.json").exists() else {"status": "not_started"}
         result.update(campaign=str(self.root), campaign_sha256=self.identity,
                       scope=self.frozen["task"]["scope"], budget=self.budget())
+        if self.goal_binding:
+            result["goal"] = goal.identity(self.goal_binding)
+            result.setdefault("open_requirements", list(self.goal_binding["contract"]["requirements"]))
+            if not result["goal"]["current"]:
+                result.update(goal.STALE)
         coordinator = self.root / "coordinator.json"
         if coordinator.exists():
             record = read(coordinator)
@@ -97,6 +111,10 @@ class Campaign:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.verify()
             state = self.snapshot()
+            if state.get("category") == "E_STALE_GOAL":
+                raise ValueError(goal.STALE["reason"])
+            if self.goal_binding:
+                goal.validate_advances(self.goal_binding["contract"], proposal.get("advances"))
             if state.get("category") == "E_FINAL_ACCEPTANCE" or state.get("status") == "completed":
                 raise ValueError("closed campaign: final evaluation cannot become development feedback")
             registry = read(self.root / "registry.json")
@@ -107,14 +125,27 @@ class Campaign:
             atomic_json(self.root / "registry-freeze.json", {"sha256": digest(self.root / "registry.json")})
         return {"registered": proposal["id"], "campaign_sha256": self.identity}
 
-    def context(self):
+    def context(self, *, brief=None):
         state = self.snapshot()
+        brief = bool(self.goal_binding) if brief is None else brief
+        rules = ["Create code through a registered coding Worker; the coordinator does not generate source",
+                 "Use public feedback only; do not tune on independent final evaluation",
+                 "Register a fresh hypothesis id; never mutate frozen target, references or acceptance"]
+        contract = self.goal_binding["contract"] if self.goal_binding else None
+        if brief:
+            result = {"view": "brief", "state": state, "task": str(self.root / "task.json"),
+                      "skills": [{"name": item["name"], "path": item["path"], "sha256": item["sha256"]}
+                                 for item in self.frozen["selection"]["selected"]],
+                      "proposal_registry": str(self.root / "registry.json"), "rules": rules}
+            if contract:
+                result.update(goal=contract["goal"], constraints=contract["constraints"],
+                              open_requirements={key: contract["requirements"][key]
+                                                 for key in state["open_requirements"]})
+            return result
         # The campaign handoff deliberately excludes held-out final metrics.
         return {"task": self.frozen["task"], "skills": self.frozen["selection"],
                 "state": state, "proposals": read(self.root / "registry.json")["proposals"],
-                "rules": ["Create code through a registered coding Worker; the coordinator does not generate source",
-                          "Use public feedback only; do not tune on independent final evaluation",
-                          "Register a fresh hypothesis id; never mutate frozen target, references or acceptance"]}
+                "rules": rules}
 
     def _feedback(self, workflow, result):
         failed = result.get("failed_stages", [])
@@ -165,7 +196,7 @@ class Campaign:
                 self.verify()
                 state = self.snapshot()
                 state.pop("coordinator", None)
-                if state.get("status") == "completed" or state.get("category") == "E_FINAL_ACCEPTANCE":
+                if state.get("status") == "completed" or state.get("category") in {"E_FINAL_ACCEPTANCE", "E_STALE_GOAL"}:
                     return state
                 budget = state["budget"]
                 if budget["wall_seconds_remaining"] <= 0:
@@ -195,7 +226,13 @@ class Campaign:
                     atomic_json(folder / "proposal.json", proposal)
                     plan = infra.candidate_plan(self.frozen, proposal, folder, self.root, state.get("public_feedback"))
                     atomic_json(folder / "source.json", plan)
-                    workflow = Workflow.create(folder / "source.json", folder)
+                    try:
+                        workflow = Workflow.create(folder / "source.json", folder,
+                                                   expected_goal_sha=self.goal_binding["sha256"] if self.goal_binding else None)
+                    except (OSError, ValueError):
+                        if not goal.current(self.goal_binding):
+                            return dict(goal.STALE)
+                        raise
                 else:
                     if read(folder / "proposal.json") != proposal:
                         raise ValueError("candidate proposal drift")
@@ -206,6 +243,8 @@ class Campaign:
                     return self._save({"status": "paused", "active_candidate": proposal["id"], "accepted": None})
                 try:
                     result = workflow.run(timeout_s=remaining, interval=interval)
+                    if result.get("category") == "E_STALE_GOAL" or not goal.current(self.goal_binding):
+                        return dict(goal.STALE)
                     if result["status"] == "paused":
                         return self._save({"status": "paused", "active_candidate": proposal["id"], "accepted": None})
                     feedback = {} if result.get("accepted") else self._feedback(workflow, result)
@@ -221,6 +260,8 @@ class Campaign:
                                           "sha256": digest(folder / "receipts/evaluate.json")}}
                         atomic_json(self.root / "experience.json", experience)
                         return self._save({"status": "completed", "accepted": True, "accepted_candidate": proposal["id"],
+                                           **{key: result[key] for key in ("open_requirements", "requirement_evidence")
+                                              if key in result},
                                            "experience": str(self.root / "experience.json")})
                     state = self._save({"status": "needs_review", "accepted": False, "last_candidate": proposal["id"], **feedback})
                     if not state["automatic_replan"]:

@@ -186,7 +186,7 @@ def validate_proposal(proposal):
             for item in value:
                 guard(item)
     guard(proposal["parameters"])
-    if set(proposal) - {"id", "hypothesis", "technique", "parameters", "on_failure"}:
+    if set(proposal) - {"id", "hypothesis", "technique", "parameters", "on_failure", "advances"}:
         raise ValueError("proposal cannot override commands, target, references or acceptance")
     if not isinstance(proposal.get("on_failure", []), list):
         raise ValueError("on_failure must be a list of public failure categories")
@@ -232,7 +232,9 @@ def candidate_plan(frozen: dict, proposal: dict, directory: Path, campaign_root:
                                          "sha256": digest(Path(__file__).with_name("infra_gate.py"))}],
                 "timeout_s": 60, "outputs": [{"id": "feedback", "path": "{workspace}/" + gate_id + ".json"}]})
             previous = gate_id
+    binding = frozen.get("goal_binding")
     return {"schema_version": 1, "name": "infra-" + proposal["id"], "goal": task["goal"],
+            **({"goal_contract": binding["path"]} if binding else {}),
             "resources": frozen["resources"], "max_parallel": 1,
             "skill_roots": [s["path"] for s in selected], "stages": stage_list,
             "infra": {"kind": task["kind"], "target": task["target"], "workload": task["workload"],

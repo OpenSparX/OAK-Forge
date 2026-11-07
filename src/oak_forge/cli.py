@@ -13,6 +13,12 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
+def context_options(parser):
+    view = parser.add_mutually_exclusive_group()
+    view.add_argument("--brief", action="store_true", default=None, help="emit goal, gaps and evidence references")
+    view.add_argument("--full", dest="brief", action="store_false", help="include full frozen context")
+
+
 def main():
     from .runtime.kernel import RuntimeErrorCode
     if sys.argv[1:2] == ["jobs"]:
@@ -39,6 +45,10 @@ def main():
         op.add_argument("--campaign", required=True)
         if operation == "propose":
             op.add_argument("--file", required=True)
+        if operation == "context":
+            context_options(op)
+        if operation == "status":
+            op.add_argument("--since", help="poll with the previous decision cursor; use an empty cursor to start")
         if operation == "run":
             op.add_argument("--timeout", type=float, default=86400)
             op.add_argument("--detach", action="store_true")
@@ -55,12 +65,14 @@ def main():
         run.add_argument("--base-url", default="https://api.deepseek.com")
     status = commands.add_parser("status")
     status.add_argument("--workspace", required=True)
+    status.add_argument("--since", help="poll with the previous decision cursor; use an empty cursor to start")
     skill = commands.add_parser("skills")
     skill.add_argument("roots", nargs="*")
     context = commands.add_parser("context", help="emit a worker handoff with pinned Skill paths")
     context.add_argument("--workspace", required=True)
     context.add_argument("--stage", required=True)
     context.add_argument("--output", help="write a frozen JSON Worker handoff")
+    context_options(context)
     accept = commands.add_parser("accept")
     accept.add_argument("--contract", required=True)
     accept.add_argument("--measurements", required=True)
@@ -95,7 +107,7 @@ def main():
                 if args.operation == "status":
                     result = campaign.snapshot()
                 elif args.operation == "context":
-                    result = campaign.context()
+                    result = campaign.context(brief=args.brief)
                 elif args.operation == "propose":
                     result = campaign.propose(read(args.file))
                 elif args.detach:
@@ -135,7 +147,7 @@ def main():
                 result = {"frozen": True, "workspace": str(workspace), "sha256": workflow.plan_sha}
             elif args.command == "context":
                 workflow = Workflow(workspace)
-                result = workflow.context(args.stage)
+                result = workflow.context(args.stage, brief=args.brief)
                 if args.output:
                     from .runtime.kernel import atomic_json
                     target = Path(args.output).resolve()
@@ -167,8 +179,12 @@ def main():
                     from .router import Router
                     router = Router(args.model, args.base_url) if args.model else None
                     result = Workflow(workspace).run(router=router, timeout_s=args.timeout)
+        since = getattr(args, "since", None)
+        if since is not None:
+            from .goal import observe
+            result = observe(result, since)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-        if isinstance(result, dict) and (result.get("accepted") is False or result.get("status") == "needs_review"):
+        if since is None and isinstance(result, dict) and (result.get("accepted") is False or result.get("status") == "needs_review"):
             raise SystemExit(1)
     except (ValueError, OSError, KeyError, StopIteration, RuntimeErrorCode) as error:
         print(json.dumps({"error": type(error).__name__, "detail": str(error)}), file=sys.stderr)

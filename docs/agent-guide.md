@@ -27,3 +27,37 @@ oak-forge jobs --root /path/to/campaign/candidates/ID/runtime status
 角色与目录不提供对抗性隔离；需要保密终验时配置独立账户/评测服务。不要为排错读取终验私有数据再自动修复。
 
 交付包含 Campaign/Workflow SHA、候选 ID、实现/产物 SHA、原始命令与评测回执、数值/状态/性能范围和未验证项。`experience.json` 只是待评审草稿；不能自动晋升为已验证 Skill。CPU fixture、真实设备和历史 A/B/C 结果分开报告。
+
+## 长任务的目标合同和精简交接
+
+在 Infra 项目的 `project.json` 或底层 Workflow 源清单中设 `"goal_contract": "goal.json"`。路径相对于该清单，活动目标文件放在运行目录外。用户确认目标、硬约束和验收规则后，再启动新工作区。以下是两阶段 Workflow 的最小示例。
+
+```json
+{
+  "revision": 1,
+  "goal": "加速推理并保持 KV 状态一致",
+  "constraints": ["固定参考实现、样本与运行平台"],
+  "requirements": {
+    "kv_state": {
+      "description": "独立评测的 KV 状态逐项一致",
+      "stage": "evaluate",
+      "gate": "state_exact",
+      "rule": {"equals": true}
+    }
+  },
+  "stages": {"implement": ["kv_state"], "evaluate": ["kv_state"]}
+}
+```
+
+`stages` 覆盖全部阶段，Infra 还包含自动插入的 `inventory_gate`、`public_quality_gate` 和 `public_performance_gate`。每个 Infra 假设在 `advances` 中声明推进的需求 ID。每项需求的 `rule` 必须与指定 Evaluator 的 gate 一致。独立评测通过后，`requirement_evidence` 记录回执路径和 SHA。
+
+用户确认改版后，原子替换活动目标文件并递增 `revision`。框架按文件 SHA 识别变更，旧工作区进入 `E_STALE_GOAL`，保留历史回执。已经执行的进程由原 supervisor 管理。新目标使用新工作区和对应的独立验收配置。
+
+```bash
+oak-forge infra context --campaign /path/to/campaign --brief
+oak-forge context --workspace /path/to/workspace --stage implement --brief
+oak-forge status --workspace /path/to/workspace --since ""
+oak-forge infra status --campaign /path/to/campaign --since "$cursor"
+```
+
+绑定目标的任务在 CLI 中默认给出精简交接，包含目标、约束、验收缺口及证据和 Skill 的引用。用 `--full` 展开原始交接。状态观察首次传空游标，之后每次保存返回的 `cursor`，仅在 `wake: true` 时交给外层 Agent。正常进度轮询保持静默，暂停、完成、需复核或协调器意外消失触发一次变化。观察命令的退出码表示查询是否成功，任务状态由返回的 `event` 和 `accepted` 表示。绑定目标的 Workflow 仅在就绪阶段多于空闲执行位时调用配置的 Router。

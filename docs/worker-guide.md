@@ -43,4 +43,4 @@ Python 以外的工具可由 `examples/command_worker.py --command-id NAME -- TO
 
 ## v0.3 领域 Worker
 
-在领域项目中，`ctx.handoff()` 提供当前阶段及 infra 任务/假设信息（也可用 CLI context）。阶段输出 ID、argv 占位符、原始测量证据和终验约束见 [领域合同](infra-contract.md)。编程阶段生成源码，后续阶段消费其已登记输出；外部工具需要完整上下游身份校验。
+在领域项目中，`ctx.handoff()` 提供包含 Infra 任务、假设和上游回执的完整交接。把交接内容送给编程 Agent 时可用 `ctx.handoff(brief=True)`。编程阶段生成源码，后续阶段消费已登记的输出。外部工具需要核对上下游产物身份。阶段输出 ID、argv 占位符、原始测量证据和终验约束见 [领域合同](infra-contract.md)。

@@ -37,10 +37,10 @@ class WorkerContext:
     def observe(self, facts: dict):
         return self.kernel.message("observe", self.job_id, "worker-" + uuid.uuid4().hex, facts)
 
-    def handoff(self):
+    def handoff(self, *, brief=False):
         """Read verified phase context, selected Skills and frozen Infra task."""
         from .workflow import Workflow
-        return Workflow(self.workspace).context(self.stage_id)
+        return Workflow(self.workspace).context(self.stage_id, brief=brief)
 
     def pending_steering(self):
         return [{"message_id": row["id"].removeprefix("message:"),
