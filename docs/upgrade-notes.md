@@ -1,13 +1,13 @@
 # 升级说明：v0.3.0 之后的变化
 
-本文说明 v0.3.0 发布后合入的改动、需要调整的配置和验证范围。版本号尚未变更，条目与 [CHANGELOG](../CHANGELOG.md) 的 Unreleased 一节对应。字段的完整列表见 [配置与状态参考](configuration.md)。
+本文说明 v0.3.0 发布后合入的改动、需要调整的配置和验证范围。本文覆盖截至 v0.6.0 的相关变更，各版本的变更归属见 [CHANGELOG](../CHANGELOG.md)。字段的完整列表见 [配置与状态参考](configuration.md)。
 
 ## 升级前先看这四条
 
 1. **旧 Campaign 不能续跑。** Campaign 冻结了框架源码的 SHA，升级后 `infra run` 会因输入漂移拒绝执行。`infra status` 和 `infra context` 仍可读取旧 Campaign 的历史，并在 `integrity` 字段里列出漂移项。需要继续的任务创建新 Campaign。
 2. **阶段进程不再继承全部环境变量。** 只继承基础白名单和显式声明的变量。依赖 SDK 路径、设备序列号、代理等变量的工具，把变量名加入 `project.json.env_passthrough` 或对应工具的 `env_passthrough`。
 3. **新项目的布局变了。** `init` 生成的 task 默认把 `inventory/reference/profile` 设为共享阶段，这三个阶段的输出在 `CAMPAIGN/shared/`。已有项目的 `task.json` 没有 `shared_phases` 字段，行为不变。
-4. **`acceptance.paired` 的每一项都要加 `statistic`。** 这是个破坏性改动，但 `acceptance.paired` 本身是 Unreleased 功能，没有发布过的项目会受影响。原先不写统计量就按比值判定，于是把 p 值声明成成对门槛可以通过校验、再被静默算成比值。现在 `ratio` 要显式写出来，配对二元结果用新的 `discordant_sign`。
+4. **`acceptance.paired` 的每一项都要加 `statistic`。** 已有成对门槛的配置需要迁移。原先不写统计量就按比值判定，于是把 p 值声明成成对门槛可以通过校验、再被静默算成比值。现在 `ratio` 要显式写出来，配对二元结果用新的 `discordant_sign`。
 
 ## 行为变化
 

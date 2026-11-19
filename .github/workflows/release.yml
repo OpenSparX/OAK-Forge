@@ -7,7 +7,7 @@ on:
       tag:
         description: Existing version tag to package
         required: true
-        default: v0.3.0
+        default: v0.6.0
 permissions:
   contents: write
 jobs:
@@ -21,6 +21,20 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install . build
+      - name: Verify package and CLI versions
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python - <<'PYTHON'
+          from importlib.metadata import version
+          import os
+          from oak_forge import __version__
+
+          tag = os.environ["RELEASE_TAG"]
+          installed = version("oak-forge")
+          if tag != f"v{installed}" or __version__ != installed:
+              raise SystemExit(f"Version mismatch: tag={tag}, package={installed}, CLI={__version__}")
+          PYTHON
       - run: python -m unittest discover -s tests -p 'test_*.py' -v
       - run: python tests/runtime_fault_suite.py --work-root "$RUNNER_TEMP/forge-release-faults"
       - run: python scripts/verify_onboarding.py

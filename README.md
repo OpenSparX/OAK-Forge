@@ -4,7 +4,13 @@
 
 OAK-Forge 用冻结的验收合同组织一轮推理优化。工程师或编程 Agent 提出假设，项目提供的 Worker 执行实现、编译、部署和测量，框架根据观测数据和固定规则作出判定。执行状态、候选结果和尝试回执保存在工作区，设备或会话中断后可以从同一份记录继续。
 
-当前 `main` 基于 V0.2.5 源码快照。该快照可通过 `snapshot/v0.2.5` 复现，Python 包与 CLI 的版本标识为 `0.3.0`。历史发布和快照可在 [Git 标签](https://github.com/OpenSparX/OAK-Forge/tags) 中查看。
+当前版本为 **v0.6.0**，由 `main` 提供。Git 标签、Python 包和 CLI 使用同一版本号。 [变更记录](CHANGELOG.md) · [全部标签](https://github.com/OpenSparX/OAK-Forge/tags)
+
+| 版本 | 主要变化 |
+|---|---|
+| [v0.6.0](docs/release-notes-v0.6.0.md) | 配对验收、测量过程检查、续跑简报与跨任务接口 |
+| [v0.5.0](docs/release-notes-v0.5.0.md) | 阶段级恢复、共享准备、候选内重试与公开门槛 |
+| [v0.4.0](docs/release-notes-v0.4.0.md) | 目标版本、精简交接与状态变化唤醒 |
 
 ## 适用任务
 
