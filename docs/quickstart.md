@@ -1,6 +1,6 @@
 # 同事快速上手
 
-1. 按 [README](../README.md) 在 Linux 安装产品分支或 v0.3.0 wheel，运行 `oak-forge doctor`。
+1. 按 [README](../README.md) 在 Linux 安装 v0.4.0 对应的源码或 wheel，运行 `oak-forge doctor`。
 2. 执行 `oak-forge init ./demo --fixture`，再依次 `infra plan --project ./demo`、`infra start --project ./demo --campaign ./run`、`infra run --campaign ./run`。
 3. 预期 baseline 公开数值失败、repair-numerics 通过。检查两份 outcome、独立 evaluate receipt 和 experience 草稿；CPU 数字不能作为 NPU 性能结果。
 4. 新建真实项目：`oak-forge init ./target --kind inference_acceleration`。按 [领域合同](infra-contract.md) 配 task、tools、资产清单和 Skill；`infra plan` 的 issues 清零后再冻结。

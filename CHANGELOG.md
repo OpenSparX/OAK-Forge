@@ -1,3 +1,9 @@
+# v0.4.0 — 2026-11-19
+
+- Bind an active goal revision and its requirements to a frozen workflow or campaign. A changed goal stops new dispatch from the old revision.
+- Match requirement evidence to evaluator gates. Add a brief handoff with evidence references and a status cursor for external Agent wakeups.
+- Skip optional Router calls when all ready stages fit into the available slots.
+
 # v0.3.0
 
 Inference Infra task contracts, Skill applicability and bounded durable optimization campaigns. Default init now creates a QAIRT/V81 domain project. See docs/release-notes-v0.3.0.md.
