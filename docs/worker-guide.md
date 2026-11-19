@@ -18,6 +18,14 @@ receipt = ctx.command("build", ["/path/to/compiler", "input.json"])
 ctx.output("build_receipt", {"command_receipt": receipt["receipt_path"]})
 ```
 
+领域 Campaign 里的 Worker 还可以读写记录，让后面的尝试和会话拿到这一次弄清的事：
+
+```python
+for note in ctx.notes():            # 与本候选有关的未关闭记录，新的在前，原文
+    ...
+ctx.note("finding", "求和在长度超过 64 时溢出")   # 自动带上候选和阶段名
+```
+
 环境接入验证活动 job、候选/attempt、nonce 和继承锁 FD；不根据布尔标记跳过锁。`output` 仅写本阶段声明的 output ID。消息与 ack 进入持久记录。
 
 ## 命令证据与恢复
@@ -43,4 +51,15 @@ Python 以外的工具可由 `examples/command_worker.py --command-id NAME -- TO
 
 ## v0.3 领域 Worker
 
-在领域项目中，`ctx.handoff()` 提供包含 Infra 任务、假设和上游回执的完整交接。`attempt` 是本阶段的第几次尝试；大于 1 时 `retries` 列出每次重试的原因，候选内重试还带上一轮公开门槛反馈的路径和 SHA。`infra.shared` 和 `infra.parent` 给出共享阶段与父候选的回执身份，消费前按其中的 SHA 核对。把交接内容送给编程 Agent 时可用 `ctx.handoff(brief=True)`。编程阶段生成源码，后续阶段消费已登记的输出。外部工具需要核对上下游产物身份。阶段输出 ID、argv 占位符、原始测量证据和终验约束见 [领域合同](infra-contract.md)。
+在领域项目中，`ctx.handoff()` 提供包含 Infra 任务、假设和上游回执的完整交接。`attempt` 是本阶段的第几次尝试；大于 1 时 `retries` 列出每次重试的原因，候选内重试还带上一轮公开门槛反馈的路径和 SHA。`infra.shared` 和 `infra.parent` 给出共享阶段与父候选的回执身份，消费前按其中的 SHA 核对。把交接内容送给编程 Agent 时用 `ctx.handoff(brief=True)`：上游回执和冻结任务只给路径，`retries` 只留最近 3 次，`notes` 最多 12 条，省略的数量分别在 `retries_omitted` 和 `notes_omitted` 里。两种交接都带 `notes`。编程阶段生成源码，后续阶段消费已登记的输出。外部工具需要核对上下游产物身份。阶段输出 ID、argv 占位符、原始测量证据和终验约束见 [领域合同](infra-contract.md)。
+
+任务声明了成对门槛时，测量脚本在同一个作业里交替运行基线和候选，把每一对的原始数值写进 `pairs`，不要自己算比值。任务声明了校准门槛时，reference 阶段的脚本用不同的种子或求和顺序多次运行参考实现，把它与自身的误差写进 `self_error`。比值、噪声和阈值都由框架计算。
+
+任务声明了 `discipline` 时，交接的 `infra.discipline_rules` 列出四条写法要求，`infra.task.discipline` 给出允许的兜底和术语表。对 Worker 的含义：
+
+- **让错误使阶段失败。** 不写 `except Exception` 后继续运行，不丢弃异常，不忽略子进程的退出码。出错就以非零退出码结束，框架会把它记为工具故障并停下，这比发布一个默认值安全。
+- **兜底要声明。** 确实需要的兜底路径，在那一行写 `oak-fallback: 标识`，标识来自 `task.discipline.fallbacks`。任务没有声明的兜底，不要加；需要时请任务负责人在新的 Campaign 里声明。
+- **implement 阶段多写两个字段。** `implementation.json` 里写 `sources`（这一轮改动的文件或目录，没有就写 `[]`）和 `report`（`changed`、`expected`、`unverified`）。
+- **用别人看得懂的词。** 报告里的自造缩写要么在术语表里，要么就地解释：`W4PC（每通道 4 比特权重）`。
+
+提交前用 `python -m oak_forge.discipline scan --task {task} 路径...` 自查。实现门槛不通过时，下一次尝试的交接里 `retries[].evidence.public_feedback` 指向 `implement_gate.json`，其中 `violations` 逐条给出文件、行号和规则。完整规则和它们看不到的情况见 [领域合同](infra-contract.md) 的“编码纪律”。

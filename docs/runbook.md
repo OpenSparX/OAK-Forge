@@ -12,7 +12,7 @@
 
 | 状态或错误 | 含义 | 处理 |
 |---|---|---|
-| execution_ready false | 当前主机缺少 Linux 执行前提 | 换到固定 Linux 执行器；doctor 不探测远端 |
+| execution_ready false | 当前解释器不能当协调器，缺项见 `missing` | 换一个解释器或主机跑 `infra run`；阶段工具不受此限，可在 argv 里写另一个解释器的绝对路径（`worker_interpreters` 一栏说明了这点）。doctor 不探测远端 |
 | workspace already frozen | 已有不可变计划 | 同一 workspace run 恢复，或新建 workspace |
 | pinned input / Skill drift | 冻结后输入改变 | 保留旧记录，新候选重新冻结。`infra status` 的 `integrity.drift` 和 `context --allow-drift` 列出具体文件 |
 | waiting_resources | 请求的合作资源尚未释放 | 检查同锁使用者，保留排队证据。设了 `queue_timeout_s` 时超时后记为 timed_out |

@@ -22,6 +22,8 @@ TRANSIENT_RETRIES = 3
 # re-reading every pinned byte. Bytes are always re-read on the first tick, at least
 # this often, before a workflow is reported completed, and by the kernel before each job.
 FULL_VERIFY_S = 300
+# How many of the things that keep growing a handoff repeats; the rest are counted, not shown.
+BRIEF_NOTES, BRIEF_RETRIES = 12, 3
 
 
 class StageOutputError(ValueError):
@@ -414,9 +416,28 @@ class Workflow:
             raise ValueError(found[0])
         if found:
             handoff["integrity"] = {"ok": False, "drift": found}
+        infra = self.plan.get("infra") or {}
+        if "notes_file" in infra:
+            # What earlier attempts and sessions wrote down for this candidate, verbatim.
+            from . import journal
+            notes = journal.relevant(infra["notes_file"], (infra.get("hypothesis") or {}).get("id"))
+            handoff["notes"] = notes[:BRIEF_NOTES]
+            if len(notes) > BRIEF_NOTES:
+                handoff["notes_omitted"] = len(notes) - BRIEF_NOTES
         if brief:
+            # References instead of contents, and the newest few of anything that grows, so the
+            # handoff stays the same size however long the campaign has run.
+            if len(handoff.get("retries", [])) > BRIEF_RETRIES:
+                handoff["retries_omitted"] = len(handoff["retries"]) - BRIEF_RETRIES
+                handoff["retries"] = handoff["retries"][-BRIEF_RETRIES:]
+            compact = {key: infra[key] for key in ("kind", "target", "scope", "hypothesis", "development_feedback",
+                                                   "discipline_rules", "task_file", "notes_file") if infra.get(key)}
+            for key in ("shared", "parent"):
+                if infra.get(key):
+                    compact[key] = infra[key]["workspace"]
             return {**handoff, "view": "brief", "workflow": str(self.workspace / "workflow.json"),
                     "stage": {key: stage[key] for key in ("id", "role", "domain_phase", "needs") if key in stage},
+                    **({"infra": compact} if compact else {}),
                     "upstream_receipts": {name: str(path) if path.is_file() else None for name, path in paths.items()}}
         return {**handoff, "stage": stage, "infra": self.plan.get("infra"),
                 "upstream_receipts": {name: json.loads(path.read_text()) if path.exists()
@@ -500,12 +521,18 @@ class Workflow:
             measurement_path = str(Path(spec["measurements"]).resolve())
             if measurement_path not in {item["path"] for item in outputs}:
                 raise ValueError("measurements must be a declared immutable output")
-            measurements = json.loads(Path(measurement_path).read_text())
+            measurements = reported = json.loads(Path(measurement_path).read_text())
+            if self.plan.get("infra"):
+                from .infra_gate import assess, resolve_pairs, verify_evidence
+                task = self.plan["infra"]["task"]
+                try:
+                    # Paired gates are judged on the ratio the framework computes from raw pairs.
+                    measurements, _ = resolve_pairs(task, reported, task["acceptance"]["gates"])
+                except (ValueError, TypeError, AttributeError):
+                    pass  # the measurement contract below reports why
             acceptance = check(spec["contract"], measurements)
             if self.plan.get("infra"):
-                from .infra_gate import assess, verify_evidence
-                task = self.plan["infra"]["task"]
-                contract = assess(task, "evaluate", measurements)
+                contract = assess(task, "evaluate", reported)
                 try:
                     verify_evidence(task, measurements, self.workspace)
                 except (ValueError, KeyError, OSError) as error:

@@ -1,8 +1,36 @@
 """Check the standalone product tree, never the surrounding user's workspace."""
 from pathlib import Path
+import hashlib
 import json
 import re
 import sys
+
+
+def manifest_state(root):
+    """Compare the tree against the release this repository records.
+
+    Without this the check passed while files it had itself recorded differed, so "release
+    check passed" said nothing about which version of the deciding arithmetic was present.
+    A listed file that is gone is a packaging error; a listed file whose bytes changed is
+    ordinary development between releases and is reported, not failed.
+    """
+    path = root / "evidence/release-validation.json"
+    if not path.is_file():
+        return {"manifest": None, "note": "no recorded release to compare against"}, []
+    recorded = json.loads(path.read_text())
+    files = recorded.get("source_files_sha256") or {}
+    changed, absent = [], []
+    for name, sha in sorted(files.items()):
+        file = root / name
+        if not file.is_file():
+            absent.append(name)
+        elif hashlib.sha256(file.read_bytes()).hexdigest() != sha:
+            changed.append(name)
+    return ({"manifest": "evidence/release-validation.json", "release": recorded.get("release"),
+             "recorded": len(files), "matched": len(files) - len(changed) - len(absent),
+             "changed": changed, "absent": absent,
+             "note": "changed files are expected between releases; record a new release to make them verifiable"},
+            [[name, "release_manifest_file_absent"] for name in absent])
 
 
 def main():
@@ -44,7 +72,9 @@ def main():
             file = target.split("#", 1)[0]
             if not (path.parent / file).is_file():
                 errors.append([str(path.relative_to(root)), "broken_document_link:" + target])
-    print(json.dumps({"pass": not errors, "files_checked": count, "errors": errors}))
+    release, manifest_errors = manifest_state(root)
+    errors += manifest_errors
+    print(json.dumps({"pass": not errors, "files_checked": count, "release_manifest": release, "errors": errors}))
     return bool(errors)
 
 

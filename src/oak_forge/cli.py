@@ -40,9 +40,17 @@ def main():
     start = operations.add_parser("start")
     start.add_argument("--project", required=True)
     start.add_argument("--campaign", required=True)
-    for operation in ["run", "status", "context", "propose", "retry-stage", "resolve"]:
+    for operation in ["run", "status", "context", "digest", "resume", "note", "propose", "retry-stage", "resolve"]:
         op = operations.add_parser(operation)
         op.add_argument("--campaign", required=True)
+        if operation == "resume":
+            op.add_argument("--max-chars", type=int, default=6000, help="size bound of the brief; lists give way, state does not")
+        if operation == "note":
+            op.add_argument("--kind", required=True, choices=["decision", "assumption", "finding", "question"])
+            op.add_argument("--text", required=True, help="at most 400 characters")
+            op.add_argument("--candidate", help="the registered proposal this note is about")
+            op.add_argument("--resolves", type=int, nargs="*", default=[], help="open notes this one answers or replaces")
+            op.add_argument("--actor", help="defaults to the current OS user")
         if operation == "propose":
             op.add_argument("--file", required=True)
         if operation == "retry-stage":
@@ -124,6 +132,13 @@ def main():
                     result = campaign.snapshot()
                 elif args.operation == "context":
                     result = campaign.context(brief=args.brief)
+                elif args.operation == "digest":
+                    result = campaign.digest()
+                elif args.operation == "resume":
+                    result = campaign.resume(args.max_chars)
+                elif args.operation == "note":
+                    result = campaign.note(args.kind, args.text, candidate=args.candidate, resolves=args.resolves,
+                                           actor=args.actor)
                 elif args.operation == "propose":
                     result = campaign.propose(read(args.file))
                 elif args.operation == "retry-stage":
@@ -215,6 +230,9 @@ def main():
         if since is not None:
             from .goal import observe
             result = observe(result, since)
+            if args.command == "infra" and result["wake"]:
+                # Woken after a long quiet stretch, the caller may no longer hold what led here.
+                result["resume"] = "oak-forge infra resume --campaign " + str(Path(args.campaign).resolve())
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if since is None and isinstance(result, dict) and (result.get("accepted") is False or result.get("status") == "needs_review"):
             raise SystemExit(1)

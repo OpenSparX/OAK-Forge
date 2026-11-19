@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from oak_forge import infra
 from oak_forge.campaign import Campaign
-from oak_forge.infra_gate import assess
+from oak_forge.infra_gate import assess, verify_evidence
 from oak_forge.runtime.kernel import ENV_BASE, Kernel, RuntimeErrorCode, alive, atomic_json, inherited, sha
 from oak_forge.workflow import Workflow, validate
 
@@ -132,6 +132,31 @@ class AdapterTests(TempCase):
         self.assertIn("adapter needs identity", issues(lambda t: t["adapters"]["tflite-gpu"].update(identity=["backend"]) or t))
         self.assertIn("adapter needs identity", issues(lambda t: t["adapters"]["tflite-gpu"].update(scope="cpu_protocol_fixture") or t))
 
+    def test_a_cpu_measurement_keeps_evidence_verification(self):
+        """Honest "no accelerator" without also switching evidence verification off.
+
+        cpu-fixture means synthetic numbers and skips evidence; a project adapter always
+        means real hardware. A real measurement taken on a CPU host was neither, so the only
+        way to declare it truthfully also silenced the evidence check.
+        """
+        task = self.task()
+        task["target"] = {"backend": "cpu-measured", "soc_model": "x86_64", "sdk_version": "numpy-2.3.3"}
+        task["scope"] = "cpu_measured"
+        task["acceptance"]["gates"]["accelerator_coverage"] = {"equals": False}
+        self.assertTrue(any("manifests required" in issue for issue in infra.validate_task(task)))
+        task["assets"] = [{"kind": kind, "path": kind + ".json"} for kind in ("workload", "reference", "io_contract")]
+        self.assertEqual(infra.validate_task(task), [])
+        metrics = {"measurement_source": "cpu_measured", "protocol_sha256": sha(task["measurement_protocol"])}
+        self.assertTrue(assess(task, "inventory", {**metrics, **task["target"]})["passed"])
+        with self.assertRaises(ValueError):
+            verify_evidence(task, metrics, self.root)
+        verify_evidence({**task, "scope": "cpu_protocol_fixture"}, metrics, self.root)  # only the fixture skips it
+        evidence = self.root / "measured.json"
+        evidence.write_text("{}")
+        verify_evidence(task, {**metrics, "evidence": [{"path": str(evidence)}]}, self.root)
+        with self.assertRaises(ValueError):
+            verify_evidence(task, {**metrics, "evidence": [{"path": str(evidence), "sha256": "0" * 64}]}, self.root)
+
     def test_builtin_adapters_keep_their_contract(self):
         task = self.task()
         self.assertEqual(infra.validate_task(task), [])
@@ -142,6 +167,21 @@ class AdapterTests(TempCase):
         seen = {**qairt["target"], "backend_version": "2", "measurement_source": "target_device",
                 "protocol_sha256": sha(task["measurement_protocol"])}
         self.assertEqual(assess(qairt, "inventory", seen)["mismatches"], ["backend_version"])
+
+
+class ProjectConfigTests(TempCase):
+    def test_a_missing_skill_root_is_a_configuration_issue(self):
+        """plan exists to list what is wrong before anything runs, so a misconfigured Skill
+        root belongs in its issue list rather than as a traceback out of plan."""
+        self.edit("project.json", lambda p: p.update(skill_roots=["skills", "absent"]))
+        value = infra.load_project(self.project)
+        self.assertIn("missing skill_roots entry: absent", value["issues"])
+        self.assertTrue(value["selection"]["selected"])  # the roots that do exist still load
+        self.edit("project.json", lambda p: p.update(skill_roots=["absent"]))
+        self.assertIn("no applicable domain Skills selected", infra.load_project(self.project)["issues"])
+        self.edit("project.json", lambda p: p.update(skill_roots=["skills"]))
+        sorted((self.project / "skills").rglob("oak-skill.json"))[0].write_text("{}")  # root present, catalog broken
+        self.assertTrue(any("Skill catalog unreadable" in issue for issue in infra.load_project(self.project)["issues"]))
 
 
 class PublicGateTests(TempCase):

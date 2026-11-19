@@ -42,6 +42,31 @@ class WorkerContext:
         from .workflow import Workflow
         return Workflow(self.workspace).context(self.stage_id, brief=brief)
 
+    def _notes(self):
+        from .workflow import Workflow
+        infra = Workflow(self.workspace).plan.get("infra") or {}
+        if "notes_file" not in infra:
+            raise ValueError("notes belong to an Infra campaign")
+        return infra
+
+    def notes(self):
+        """Open campaign notes for this candidate, newest first, exactly as they were written."""
+        from . import journal
+        infra = self._notes()
+        return journal.relevant(infra["notes_file"], (infra.get("hypothesis") or {}).get("id"))
+
+    def note(self, kind: str, text: str, *, resolves=()):
+        """Record a decision, assumption, finding or question so a later attempt or session gets it back."""
+        from . import discipline, journal
+        from .infra import known_terms
+        infra = self._notes()
+        config, proposal = infra["task"].get("discipline"), infra.get("hypothesis")
+        check = None
+        if isinstance(config, dict) and "glossary" in config:
+            check = lambda value: discipline.undefined_terms(value, config["glossary"], known_terms(infra["task"], proposal))
+        return journal.add(infra["notes_file"], kind, text, actor="worker:" + self.stage_id,
+                           candidate=(proposal or {}).get("id"), resolves=resolves, undefined=check)
+
     def pending_steering(self):
         return [{"message_id": row["id"].removeprefix("message:"),
                  "payload": row["payload"]["payload"]}

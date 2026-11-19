@@ -121,6 +121,59 @@ class DriftTests(TempCase):
         self.assertFalse(json.loads(cli.stdout)["integrity"]["ok"])
 
 
+class ProvenanceTests(TempCase):
+    """A pin says the bytes did not change during this campaign. It does not say which
+    version of the deciding arithmetic they are: the anchor is whatever was on disk at
+    freeze time. That difference is now recorded instead of being left unstated."""
+
+    def manifest(self):
+        recorded = infra.release_manifest()
+        if recorded is None:
+            self.skipTest("no release manifest in this installation")
+        return recorded
+
+    def test_freezing_records_which_release_the_framework_source_is(self):
+        manifest, campaign = self.manifest(), self.campaign()
+        framework = campaign.frozen["framework"]
+        self.assertEqual(framework["release"], manifest["release"])
+        self.assertIn("infra_gate.py", {Path(pin["path"]).name for pin in campaign.frozen["pins"]})
+        recorded = {name for name in manifest["files"] if name.startswith("src/") and name.endswith(".py")}
+        buckets = set(framework["matched"]) | set(framework["changed"]) | set(framework["absent"])
+        self.assertEqual(buckets, recorded)  # every recorded source lands in exactly one bucket
+        self.assertNotIn("src/oak_forge/data/demo.json", framework["absent"])  # a campaign pins sources
+        state = campaign.snapshot()
+        self.assertNotIn("integrity", state)  # the inputs are intact either way
+        if framework["verified"]:
+            self.assertEqual((framework["changed"], framework["unlisted"]), ([], []))
+            self.assertNotIn("framework", state)
+        else:
+            self.assertEqual(state["framework"]["changed"], framework["changed"])
+
+    def test_comparison_names_changed_absent_and_unlisted_files(self):
+        manifest = self.manifest()
+        package = Path(infra.__file__).resolve().parent
+        changed = infra.release_state([{"path": str(package / "infra_gate.py"), "sha256": "0" * 64}])
+        self.assertEqual(changed["changed"], ["src/oak_forge/infra_gate.py"])
+        self.assertFalse(changed["verified"])
+        self.assertIn("src/oak_forge/campaign.py", changed["absent"])  # recorded, not pinned by this call
+        added = infra.release_state([{"path": str(package / "brand_new.py"), "sha256": "1" * 64}])
+        self.assertEqual(added["unlisted"], ["src/oak_forge/brand_new.py"])
+        self.assertEqual(infra.release_state([])["changed"], [])  # nothing pinned, nothing contradicted
+        intact = [{"path": str(package.parent / name[4:]), "sha256": sha} for name, sha in manifest["files"].items()
+                  if name.startswith("src/") and name.endswith(".py")]
+        self.assertTrue(infra.release_state(intact)["verified"])
+
+    def test_digest_marks_the_candidate_that_is_still_active(self):
+        campaign = self.campaign()
+        proposal = campaign.proposals()[0]
+        folder = campaign.root / "candidates" / proposal["id"]
+        folder.mkdir(parents=True)
+        atomic_json(folder / "proposal.json", proposal)
+        self.assertEqual(campaign.digest()["candidates"][0]["status"], "open")
+        atomic_json(campaign.root / "result.json", {"status": "needs_review", "active_candidate": proposal["id"]})
+        self.assertEqual(campaign.digest()["candidates"][0]["status"], "active")
+
+
 class EvidenceTests(TempCase):
     def test_framework_hashes_evidence_and_only_cross_checks_a_reported_sha(self):
         task = {"scope": "target_device"}

@@ -4,21 +4,28 @@ from __future__ import annotations
 import fcntl
 import getpass
 import json
+import os
 from contextlib import contextmanager
 from pathlib import Path
 import sys
 import time
 
-from . import catalog, goal, infra
+from . import catalog, discipline, goal, infra, journal
 from .acceptance import check
 from .artifacts import ArtifactStore
-from .infra_gate import assess
+from .infra_gate import assess, assess_implementation
 from .runtime.kernel import atomic_json, digest, owner, alive
 from .workflow import Workflow
 
 SHARED = "shared"
 GATES = {"inventory_gate": "inventory", "public_quality_gate": "public_quality",
          "public_performance_gate": "public_performance"}
+PUBLIC_GATES = {gate: phase for gate, phase in GATES.items() if phase != "inventory"}
+DISCIPLINE_GATE = "implement_gate"
+# The resume brief shows at most this many of each list and counts what it leaves out.
+RESUME_LIMITS = {"tried": 8, "dead_ends": 5, "untried": 8, "notes": 12}
+RESUME_TRIM = ("dead_ends", "tried", "untried", "notes")  # which list gives way first on a tie
+TEXT_CLIP = 240
 
 
 def read(path):
@@ -68,6 +75,15 @@ class Campaign:
         for item in value["task"].get("assets", []):
             path = (value["root"] / item["path"]).resolve()
             pins.append({"path": str(path), "sha256": digest(path)})
+        # Interface contracts and the upstream deliverables this campaign builds on are inputs
+        # like any other: the bytes it judged against must still be there when it resumes.
+        for item in value["interfaces"]:
+            pins.append({"path": item["path"], "sha256": item["sha256"]})
+        for link in value["upstream"]:
+            pins += infra._pins(link)
+            # Whether the upstream will hear that someone depends on it is decided before freezing.
+            link["registered"] = os.access(link["campaign"], os.W_OK)
+        predecessor = cls._predecessor(value["root"], value["task"])
         # Pin the installed framework implementation as well as project tools.
         for path in Path(__file__).parent.rglob("*.py"):
             pins.append({"path": str(path), "sha256": digest(path)})
@@ -78,6 +94,15 @@ class Campaign:
                   "env_passthrough": value["project"].get("env_passthrough", []),
                   "resource_policy": value["project"].get("resource_policy"),
                   "project_files": value["project_pins"],
+                  # Which release the pinned framework source is, as far as this installation
+                  # can tell. Pins give continuity inside one campaign; this gives provenance.
+                  "framework": infra.release_state(pins),
+                  # Every declared fallback the project's own tools take, with its location.
+                  **({"discipline": {key: value["discipline"][key] for key in ("files", "fallbacks")}}
+                     if value["discipline"] else {}),
+                  **({"interfaces": value["interfaces"]} if value["interfaces"] else {}),
+                  **({"upstream": value["upstream"]} if value["upstream"] else {}),
+                  **({"predecessor": predecessor} if predecessor else {}),
                   "selection": value["selection"], "pins": pins}
         if binding:
             frozen["goal_binding"] = binding
@@ -85,7 +110,61 @@ class Campaign:
         atomic_json(root / "freeze.json", {"campaign_sha256": digest(root / "campaign.json")})
         atomic_json(root / "registry.json", {"proposals": value["hypotheses"]})
         atomic_json(root / "registry-freeze.json", {"sha256": digest(root / "registry.json")})
-        return cls(root)
+        campaign = cls(root)
+        for link in value["upstream"]:
+            if link["registered"]:
+                campaign._register(link)
+        return campaign
+
+    @staticmethod
+    def _predecessor(project_root, task):
+        """What an earlier campaign on the same task learned, copied in so it survives that
+        campaign being moved. Its results were measured under other inputs and are context,
+        never evidence for this campaign."""
+        if "predecessor" not in task:
+            return None
+        old = Campaign((project_root / task["predecessor"]).resolve())
+        history = old.digest()
+        return {"campaign": str(old.root), "campaign_sha256": old.identity,
+                "upstream": [{"name": link["name"], "candidate_id": link["candidate_id"]}
+                             for link in old.frozen.get("upstream", [])],
+                "candidates": [{key: item[key] for key in ("candidate_id", "status", "technique", "parameters", "hypothesis")}
+                               for item in history["candidates"]],
+                "dead_ends": history["dead_ends"],
+                "notes": [note for note in old.notes() if note["open"]]}
+
+    def _register(self, link):
+        """Tell the upstream campaign who built on which of its candidates."""
+        path = Path(link["campaign"]) / "dependents.json"
+        with (Path(link["campaign"]) / "dependents.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            entries = read(path)["dependents"] if path.exists() else []
+            entries.append({"campaign": str(self.root), "campaign_sha256": self.identity, "as": link["name"],
+                            "pinned_candidate": link["candidate_id"], "at": time.time()})
+            atomic_json(path, {"dependents": entries})
+
+    def _upstream_state(self):
+        """Has an upstream campaign delivered something newer than what this one was measured against?"""
+        states = []
+        for link in self.frozen.get("upstream", []):
+            state = {"name": link["name"], "campaign": link["campaign"], "pinned_candidate": link["candidate_id"]}
+            try:
+                current = read(Path(link["campaign"]) / "result.json").get("accepted_candidate")
+            except (OSError, ValueError):
+                states.append({**state, "reachable": False})
+                continue
+            states.append({**state, "current_candidate": current, "stale": current != link["candidate_id"]})
+        return states
+
+    def _dependents(self):
+        """Campaigns that registered as building on this one, and whether they pinned its current deliverable."""
+        path = self.root / "dependents.json"
+        if not path.exists():
+            return []
+        result = read(self.root / "result.json") if (self.root / "result.json").exists() else {}
+        current = result.get("accepted_candidate")
+        return [{"campaign": item["campaign"], "as": item["as"], "pinned_candidate": item["pinned_candidate"],
+                 "stale": item["pinned_candidate"] != current} for item in read(path)["dependents"]]
 
     @staticmethod
     def _admit(proposal, known, task):
@@ -95,6 +174,9 @@ class Campaign:
             raise ValueError("parent must be an already registered proposal")
         if proposal.get("on_accepted") and not task.get("objective"):
             raise ValueError("on_accepted proposals need a task objective")
+        undefined = infra.term_issues(task, proposal)
+        if undefined:
+            raise ValueError(undefined[0])
 
     def __init__(self, directory):
         self.root = Path(directory).resolve()
@@ -178,9 +260,25 @@ class Campaign:
         score = float("-inf") if not objective or value is None else -value if objective["direction"] == "min" else value
         return (outcome["accepted"], public.get("gates_passed", 0), score, -outcome["sequence"])
 
+    def _improves(self, challenger, incumbent):
+        """Is the challenger better than the incumbent by more than the measurement noise of either?"""
+        spec = self.frozen["task"].get("objective")
+        new, old = (outcome.get("public", {}).get("objective") for outcome in (challenger, incumbent))
+        if not spec or not new or not old or not old["value"]:
+            return False
+        gain = (old["value"] - new["value"] if spec["direction"] == "min" else new["value"] - old["value"]) / old["value"]
+        return gain > max(new.get("noise", 0), old.get("noise", 0))
+
     def best(self, accepted_only=False):
         values = [outcome for outcome in self.outcomes() if outcome["accepted"] or not accepted_only]
-        return max(values, key=self._rank) if values else None
+        if not values or not accepted_only:
+            return max(values, key=self._rank) if values else None
+        # The deliverable only changes hands for a gain that exceeds the noise floor.
+        incumbent = values[0]
+        for outcome in values[1:]:
+            if self._improves(outcome, incumbent):
+                incumbent = outcome
+        return incumbent
 
     def _carry(self):
         """Facts every saved state repeats: the best candidate so far and any accepted one."""
@@ -213,6 +311,20 @@ class Campaign:
         if found:
             result["integrity"] = {"ok": False, "drift": found,
                                    "note": "history is readable; run, propose and retry need intact inputs"}
+        framework = self.frozen.get("framework")
+        if framework and not framework.get("verified"):
+            # Separate from integrity: the inputs are intact, but the framework source they
+            # pin is not the recorded release, so "frozen source verified" does not mean
+            # "the deciding arithmetic is the released arithmetic".
+            result["framework"] = {key: framework[key] for key in
+                                   ("release", "verified", "changed", "absent", "unlisted", "note") if key in framework}
+        upstream, dependents = self._upstream_state(), self._dependents()
+        if upstream:
+            # Not drift: the pinned upstream bytes are intact. It says the conclusions here hold
+            # for the pinned upstream deliverable, and whether a newer one exists.
+            result["upstream"] = upstream
+        if dependents:
+            result["dependents"] = dependents
         if self.goal_binding:
             result["goal"] = goal.identity(self.goal_binding)
             result.setdefault("open_requirements", list(self.goal_binding["contract"]["requirements"]))
@@ -231,20 +343,48 @@ class Campaign:
         return {"candidates_used": used, "max_candidates": task["budget"]["max_candidates"],
                 "wall_seconds_remaining": max(0, self.frozen["created_at"] + task["budget"]["wall_seconds"] - time.time())}
 
+    RULES = ["Create code through a registered coding Worker; the coordinator does not generate source",
+             "Use public feedback only; do not tune on independent final evaluation",
+             "Register a fresh hypothesis id; never mutate frozen target, references or acceptance",
+             "Retry a stopped stage with infra retry-stage; a rejected final evaluation is never retried"]
+
+    # --- notes that outlive a conversation -----------------------------------------
+
+    def _undefined(self):
+        """A check for coined terms the task does not define, or None when it keeps no glossary."""
+        task = self.frozen["task"]
+        config = task.get("discipline")
+        if not isinstance(config, dict) or "glossary" not in config:
+            return None
+        registry = read(self.root / "registry.json").get("proposals", [])
+        known = infra.known_terms(task) | discipline.words([p.get(key) for p in registry for key in ("id", "technique")])
+        return lambda text: discipline.undefined_terms(text, config["glossary"], known)
+
+    def note(self, kind, text, *, candidate=None, resolves=(), actor=None):
+        """Record a decision, assumption, finding or question. Allowed while the coordinator runs."""
+        registry = read(self.root / "registry.json").get("proposals", [])
+        if candidate is not None and candidate not in {proposal["id"] for proposal in registry}:
+            raise ValueError("note candidate is not a registered proposal: " + str(candidate))
+        value = journal.add(self.root / "notes.json", kind, text, actor=actor or operator(), candidate=candidate,
+                            resolves=resolves, undefined=self._undefined())
+        return {"noted": value["n"], "kind": kind,
+                "open_notes": sum(item["open"] for item in journal.read(self.root / "notes.json"))}
+
+    def notes(self):
+        return journal.read(self.root / "notes.json")
+
     def context(self, *, brief=None):
         state = self.snapshot()
         brief = bool(self.goal_binding) if brief is None else brief
-        rules = ["Create code through a registered coding Worker; the coordinator does not generate source",
-                 "Use public feedback only; do not tune on independent final evaluation",
-                 "Register a fresh hypothesis id; never mutate frozen target, references or acceptance",
-                 "Retry a stopped stage with infra retry-stage; a rejected final evaluation is never retried"]
+        rules = self.RULES
         contract = self.goal_binding["contract"] if self.goal_binding else None
         shared = self._shared_link()
         if brief:
             result = {"view": "brief", "state": state, "task": str(self.root / "task.json"),
                       "skills": [{"name": item["name"], "path": item["path"], "sha256": item["sha256"]}
                                  for item in self.frozen["selection"]["selected"]],
-                      "proposal_registry": str(self.root / "registry.json"), "rules": rules}
+                      "proposal_registry": str(self.root / "registry.json"), "rules": rules,
+                      "resume": "oak-forge infra resume --campaign " + str(self.root)}
             if shared:
                 result["shared"] = shared["workspace"]
             if contract:
@@ -258,7 +398,273 @@ class Campaign:
                 "candidates": [{key: outcome[key] for key in ("candidate_id", "accepted", "category", "parent",
                                                                  "rounds", "public", "resolution") if key in outcome}
                                for outcome in self.outcomes()],
-                "rules": rules}
+                "digest": self.digest(), "notes": self.notes(), "rules": rules}
+
+    # --- resuming without the earlier conversation ----------------------------------
+
+    def _output_log(self, folder, stage):
+        """Where the current attempt of a stage wrote its output, without opening the workflow
+        (a drifted one must still be readable)."""
+        try:
+            identity = digest(folder / "workflow.json")
+        except OSError:
+            return []
+        attempts = read(folder / "attempts.json")["stages"] if (folder / "attempts.json").exists() else {}
+        number = attempts.get(stage, 1)
+        job = "flow-%s-%s%s" % (identity[:20], stage, "" if number == 1 else ".a%d" % number)
+        path = folder / "runtime" / "jobs" / job / "output.log"
+        return [str(path)] if path.exists() else []
+
+    def _next(self, state):
+        """What to do now, derived from state alone, for an Agent that remembers nothing."""
+        command = lambda operation: "oak-forge infra %s --campaign %s" % (operation, self.root)
+        active, category = state.get("active_candidate"), state.get("category")
+        folder = self.root / "candidates" / active if active else self.root / SHARED
+        failed = (state.get("failed_stages") or [None])[0]
+        jobs = "oak-forge jobs --root %s status" % (folder / "runtime")
+        step = lambda do, commands=(), read_first=(): {"do": do, "commands": list(commands), "read_first": list(read_first)}
+        if state.get("integrity"):
+            return step("frozen inputs changed: restore the listed files or start a new campaign; history stays readable",
+                        read_first=state["integrity"]["drift"][:3])
+        if category == "E_STALE_GOAL":
+            return step("the bound goal changed: review it and freeze a new campaign")
+        status = state.get("status")
+        if status in ("not_started", "paused"):
+            return step("continue the campaign", [command("run")])
+        if status == "running":
+            if (state.get("coordinator") or {}).get("alive") is False:
+                return step("the coordinator is gone while the campaign was running: take it over", [command("run")])
+            return step("a coordinator is running: wait, and poll with the cursor instead of re-reading everything",
+                        [command("status") + " --since CURSOR"])
+        if status == "budget_exhausted":
+            return step("the budget is spent without an accepted candidate: report what was tried; new work needs a new campaign",
+                        [command("digest")])
+        if status == "completed":
+            deliver = [str(self.root / "experience.json")]
+            if self.frozen["task"].get("objective") and not state.get("closed") and not state.get("budget_exhausted"):
+                return step("a candidate is accepted: deliver it, or register an on_accepted hypothesis to improve the objective",
+                            [command("propose") + " --file FILE", command("run")], deliver)
+            return step("a candidate is accepted: check its evaluation receipt and deliver it", read_first=deliver)
+        if category == "E_FINAL_ACCEPTANCE":
+            return step("final evaluation rejected the candidate: tuning is closed, report the result; do not retry or propose")
+        if category == discipline.CATEGORY:
+            return step("the implementation was written or reported badly: read the violations, fix them, redo implement",
+                        [command("retry-stage") + ' --reason "WHAT WAS FIXED"', command("run")],
+                        [str(folder / (DISCIPLINE_GATE + ".json"))])
+        if category == "E_CANARY":
+            return step("a tool accepted a deliberately broken input: fix the tool (a frozen tool needs a new campaign)",
+                        [command("retry-stage") + ' --reason "WHAT WAS FIXED"', command("run")],
+                        [str(folder / (str(failed) + ".json"))])
+        kind = state.get("failure_class")
+        if kind == "infrastructure":
+            return step("a tool or the environment failed at stage %s: read its job log, check what it left behind, then retry "
+                        "the stage or abandon the candidate" % failed,
+                        [jobs, command("retry-stage") + ' --reason "CAUSE AND FIX"',
+                         command("resolve") + ' --action abandon-candidate --reason "WHY"', command("run")],
+                        self._output_log(folder, failed) if failed else [])
+        if kind == "coordinator":
+            return step("the coordinator could not read its own state; nothing was judged: run again", [command("run")])
+        return step("no registered hypothesis fits the last public failure: read the digest, register a new hypothesis, run",
+                    [command("digest"), command("propose") + " --file FILE", command("run")])
+
+    def resume(self, max_chars=6000):
+        """Everything needed to take the campaign over, in a fixed shape and a bounded size.
+
+        It is for an Agent whose earlier conversation is gone. Lists that grow with the
+        campaign show their newest entries and count the rest under `omitted`; nothing is cut
+        silently, and the state, the next step and the rules are never what gives way.
+        """
+        if type(max_chars) is not int or max_chars < 2000:
+            raise ValueError("max_chars must be an integer of at least 2000")
+        task, state, history = self.frozen["task"], self.snapshot(), self.digest()
+        clipped = [0]
+
+        def clip(text, limit=TEXT_CLIP):
+            if isinstance(text, str) and len(text) > limit:
+                clipped[0] += 1
+                return text[:limit - 1] + "…"
+            return text
+
+        def failing(candidate):
+            """What the framework's own gates last said is wrong with this candidate."""
+            last = candidate["rounds"][-1]
+            found = [{"phase": phase, "category": view.get("category"), "failed_gates": view.get("failed_gates", []),
+                      "values": {name: view["values"].get(name) for name in view.get("failed_gates", [])}}
+                     for phase, view in last["gates"].items() if view.get("passed") is False]
+            written = last.get("discipline") or {}
+            if written.get("passed") is False:
+                found.insert(0, {"phase": "implement", "category": discipline.CATEGORY,
+                                 "violations": len(written.get("violations", []))})
+            return found
+
+        by_id = {candidate["candidate_id"]: candidate for candidate in history["candidates"]}
+        lists = {
+            "tried": [{"candidate": c["candidate_id"], "status": c["status"], "technique": c["technique"],
+                       "hypothesis": clip(c["hypothesis"]), **({"rationale": clip(c["rationale"])} if "rationale" in c else {}),
+                       "rounds": len(c["rounds"]), "failing": failing(c)} for c in reversed(history["candidates"])],
+            "dead_ends": [{key: item[key] for key in ("candidate", "round", "technique", "category", "failed_gates")}
+                          for item in reversed(history["dead_ends"])],
+            "untried": sorted(({"id": p["id"], "hypothesis": clip(p["hypothesis"]), "triggered": p["triggered"],
+                                **({"rationale": clip(p["rationale"])} if "rationale" in p else {})}
+                               for p in history["not_run"]), key=lambda item: not item["triggered"]),
+            "notes": [{key: note[key] for key in ("n", "kind", "text", "candidate", "actor") if key in note}
+                      for note in reversed(self.notes()) if note["open"]]}
+        shown = {name: min(len(items), RESUME_LIMITS[name]) for name, items in lists.items()}
+        focus = state.get("active_candidate") or (state.get("best_candidate") or {}).get("candidate_id")
+        integrity = state.get("integrity")
+        attention = []
+        for link in state.get("upstream", []):
+            if link.get("reachable") is False:
+                attention.append("upstream %s cannot be read at %s" % (link["name"], link["campaign"]))
+            elif link["stale"]:
+                attention.append("upstream %s now delivers %s; this campaign was measured against %s and its results hold for "
+                                 "that one only. To follow the upstream, start a new campaign with this one as predecessor"
+                                 % (link["name"], link["current_candidate"], link["pinned_candidate"]))
+        stale = [item["campaign"] for item in state.get("dependents", []) if item["stale"]]
+        if stale:
+            attention.append("%d campaign(s) built on an earlier deliverable of this one: %s" % (len(stale), ", ".join(stale[:3])))
+        previous = self.frozen.get("predecessor")
+        core = {
+            "view": "resume", "campaign": str(self.root), "goal": clip(task["goal"], 400),
+            "target": {**{key: task["target"].get(key) for key in ("backend", "soc_model", "sdk_version")},
+                       "kind": task["kind"], "scope": task["scope"]},
+            "acceptance": {"final_gates": task["acceptance"]["gates"], "objective": task.get("objective")},
+            "rules": ["Trust this brief and the files it points to over anything remembered from an earlier conversation"]
+                     + self.RULES + (infra.DISCIPLINE_RULES if isinstance(task.get("discipline"), dict) else []),
+            "state": {**{key: state[key] for key in ("status", "accepted", "accepted_candidate", "active_candidate",
+                                                      "last_candidate", "phase", "round", "failure_class", "category",
+                                                      "failed_stages", "automatic_replan", "closed") if key in state},
+                      "candidates_used": state["budget"]["candidates_used"],
+                      "max_candidates": state["budget"]["max_candidates"],
+                      "wall_seconds_remaining": int(state["budget"]["wall_seconds_remaining"]),
+                      **({"integrity": {"ok": False, "drifted": len(integrity["drift"])}} if integrity else {})},
+            "next": self._next(state),
+            **({"attention": attention} if attention else {}),
+            **({"predecessor": {"campaign": previous["campaign"], "dead_ends": len(previous["dead_ends"]),
+                                "candidates": len(previous["candidates"]), "see": "infra digest"}} if previous else {}),
+            **({"focus": {"candidate": focus, "failing": failing(by_id[focus])}} if focus in by_id else {}),
+            # Where the full material is. Paths are under `campaign`; commands take --campaign.
+            "pointers": {"files": ["task.json", "registry.json", "notes.json", "audit.json", "shared/", "candidates/ID/"],
+                         "commands": ["infra digest", "infra context --full", "infra note --kind KIND --text TEXT",
+                                      "infra status --since CURSOR"]}}
+        measure = lambda value: len(json.dumps(value, ensure_ascii=False, sort_keys=True))
+
+        def build():
+            return {**core, **{name: items[:shown[name]] for name, items in lists.items()},
+                    "omitted": {**{name: len(items) - shown[name] for name, items in lists.items()},
+                                "clipped_texts": clipped[0]}}
+
+        body = build()
+        while measure(body) + 64 > max_chars and any(shown.values()):
+            # The longest list gives one entry at a time, so each keeps something for as long as it can.
+            longest = max(RESUME_TRIM, key=lambda name: (shown[name], -RESUME_TRIM.index(name)))
+            shown[longest] -= 1
+            body = build()
+        body["size"] = {"chars": 0, "max_chars": max_chars, "within": True}
+        for _ in range(4):  # the size counts itself
+            body["size"]["chars"] = measure(body)
+            body["size"]["within"] = body["size"]["chars"] <= max_chars
+        return body
+
+    # --- trajectory digest --------------------------------------------------------
+
+    def _gate_view(self, path, candidate_id):
+        value = read(path)
+        view = {key: value[key] for key in ("passed", "category", "failed_gates", "reason", "paired", "calibrated")
+                if key in value}
+        view["values"] = {name: item.get("value") for name, item in value.get("gates", {}).items()}
+        view["verified"] = (value.get("task_sha256") == digest(self.root / "task.json")
+                            and value.get("candidate_id") == candidate_id)
+        return view
+
+    def _discipline_view(self, path, candidate_id):
+        value = read(path)
+        view = {key: value[key] for key in ("passed", "violations", "fallbacks", "report") if key in value}
+        view["verified"] = (value.get("task_sha256") == digest(self.root / "task.json")
+                            and value.get("candidate_id") == candidate_id)
+        return view
+
+    def digest(self):
+        """What every candidate tried and what the public gates said, in one fixed structure.
+
+        It is assembled mechanically from gate feedback the framework wrote. No model
+        summarises it, so nothing is lost or reinterpreted on the way to whoever plans the
+        next hypothesis, and no final-evaluation measurement can enter it.
+        """
+        task = self.frozen["task"]
+        objective = (task.get("objective") or {}).get("metric")
+        registry = read(self.root / "registry.json").get("proposals", [])
+        result = read(self.root / "result.json") if (self.root / "result.json").exists() else {}
+        active = result.get("active_candidate")
+        outcomes = self.outcomes()
+        closed = {outcome["candidate_id"]: outcome for outcome in outcomes}
+        candidates, curve, dead_ends = [], [], []
+        for proposal in registry:
+            name, folder = proposal["id"], self.root / "candidates" / proposal["id"]
+            if not (folder / "proposal.json").exists():
+                continue
+            rounds = []
+            log = read(folder / "attempts.json")["log"] if (folder / "attempts.json").exists() else []
+            for entry in log:  # each retry that superseded a public gate ended one round
+                gates = {}
+                for gate, phase in PUBLIC_GATES.items():
+                    path = folder / "attempts" / gate / ("a%d" % entry["superseded"].get(gate, 0)) / "outputs" / (gate + ".json")
+                    if path.exists():
+                        gates[phase] = self._gate_view(path, name)
+                path = (folder / "attempts" / DISCIPLINE_GATE / ("a%d" % entry["superseded"].get(DISCIPLINE_GATE, 0))
+                        / "outputs" / (DISCIPLINE_GATE + ".json"))
+                written = {"discipline": self._discipline_view(path, name)} if path.exists() else {}
+                if gates or written:
+                    rounds.append({"round": len(rounds) + 1, "gates": gates, **written,
+                                   "ended_by": {"actor": entry["actor"], "reason": entry["reason"]}})
+            current = {phase: self._gate_view(folder / (gate + ".json"), name)
+                       for gate, phase in PUBLIC_GATES.items() if (folder / (gate + ".json")).exists()}
+            path = folder / (DISCIPLINE_GATE + ".json")
+            written = {"discipline": self._discipline_view(path, name)} if path.exists() else {}
+            if current or written or not rounds:
+                rounds.append({"round": len(rounds) + 1, "gates": current, **written})
+            outcome = closed.get(name)
+            status = ("active" if outcome is None and name == active else
+                      "open" if outcome is None else "accepted" if outcome["accepted"]
+                      else "abandoned" if "resolution" in outcome else "closed")
+            for item in rounds:
+                performance = item["gates"].get("public_performance", {})
+                value = ((performance.get("paired") or {}).get(objective) or {}).get("value", performance.get("values", {}).get(objective))
+                curve.append({"candidate": name, "round": item["round"],
+                              "gates_passed": sum(view.get("passed") is True for view in item["gates"].values()),
+                              **({"objective": value} if objective else {})})
+                for phase, view in item["gates"].items():
+                    if view.get("category") in infra.PUBLIC_FAILURES:
+                        dead_ends.append({"candidate": name, "round": item["round"], "technique": proposal["technique"],
+                                          "parameters": proposal["parameters"], "phase": phase,
+                                          "category": view["category"], "failed_gates": view.get("failed_gates", []),
+                                          "values": view["values"]})
+            candidates.append({"candidate_id": name, "status": status, "hypothesis": proposal["hypothesis"],
+                               **({"rationale": proposal["rationale"]} if "rationale" in proposal else {}),
+                               "technique": proposal["technique"], "parameters": proposal["parameters"],
+                               **({"parent": proposal["parent"]} if "parent" in proposal else {}),
+                               **({"category": outcome["category"]} if outcome and "category" in outcome else {}),
+                               "rounds": rounds})
+        not_run = [{**{key: proposal[key] for key in ("id", "hypothesis", "rationale", "technique", "on_failure",
+                                                        "on_accepted", "parent", "priority") if key in proposal},
+                    "triggered": self._triggered(proposal, outcomes)}
+                   for proposal in registry if not (self.root / "candidates" / proposal["id"] / "proposal.json").exists()]
+        audit = read(self.root / "audit.json")["events"] if (self.root / "audit.json").exists() else []
+        return {"target": {"final_gates": task["acceptance"]["gates"],
+                           "public": task["acceptance"].get("public", infra.DEFAULT_PUBLIC),
+                           "paired": task["acceptance"].get("paired", {}), "objective": task.get("objective"),
+                           # The terms a reader needs and every fallback path that is allowed to exist.
+                           **({"discipline": {"glossary": task["discipline"].get("glossary", {}),
+                                              "fallbacks": task["discipline"].get("fallbacks", {}),
+                                              "tool_fallbacks_in_use": self.frozen.get("discipline", {}).get("fallbacks", [])}}
+                              if isinstance(task.get("discipline"), dict) else {}),
+                           **({"interfaces": [{key: item[key] for key in ("name", "role", "version", "conditions")}
+                                              for item in self.frozen["interfaces"]]} if self.frozen.get("interfaces") else {}),
+                           **({"upstream": self._upstream_state()} if self.frozen.get("upstream") else {})},
+                **({"predecessor": self.frozen["predecessor"]} if self.frozen.get("predecessor") else {}),
+                "candidates": candidates, "curve": curve, "dead_ends": dead_ends, "not_run": not_run,
+                "interventions": [{key: event[key] for key in ("action", "stage", "candidate_id", "active_candidate",
+                                                                "reason", "actor") if key in event} for event in audit]}
 
     # --- campaign-level shared phases and candidate lineage -----------------------
 
@@ -311,7 +717,9 @@ class Campaign:
             measurements = workflow.workspace / (infra.OUTPUTS[phase] + ".json")
             if feedback.exists() and measurements.exists():
                 value = read(feedback)
-                checked = assess(self.frozen["task"], phase, read(measurements))
+                argv = next(s["argv"] for s in workflow.plan["stages"] if s["id"] == stage)
+                reference = read(Path(argv[argv.index("--reference") + 1])) if "--reference" in argv else None
+                checked = assess(self.frozen["task"], phase, read(measurements), reference)
                 if (value.get("task_sha256") == digest(self.root / "task.json")
                         and value.get("measurements_sha256") == digest(measurements)
                         and value.get("candidate_id") == candidate_id
@@ -321,8 +729,31 @@ class Campaign:
                     return {"failure_class": "candidate" if public else "infrastructure", "category": category,
                             "automatic_replan": public,
                             "public_feedback": {"path": str(feedback), "sha256": digest(feedback)}}
+        if failed == [DISCIPLINE_GATE] and states.get(stage) == "failed":
+            feedback = workflow.workspace / (stage + ".json")
+            published = workflow.workspace / (infra.OUTPUTS["implement"] + ".json")
+            if feedback.exists() and published.exists():
+                value = read(feedback)
+                argv = next(s["argv"] for s in workflow.plan["stages"] if s["id"] == stage)
+                sources = [argv[index + 1] for index, word in enumerate(argv[:-1]) if word == "--source"]
+                checked = assess_implementation(self.frozen["task"], read(published), workflow.workspace, sources,
+                                                read(workflow.workspace / "proposal.json"))
+                if (value.get("task_sha256") == digest(self.root / "task.json")
+                        and value.get("measurements_sha256") == digest(published)
+                        and value.get("candidate_id") == candidate_id
+                        and value.get("category") == checked["category"] == discipline.CATEGORY):
+                    # The change is written or reported badly. That says nothing about the
+                    # hypothesis, so it never selects another one: only the implementation is redone.
+                    return {"failure_class": "candidate", "category": discipline.CATEGORY, "automatic_replan": False,
+                            "public_feedback": {"path": str(feedback), "sha256": digest(feedback)}}
         if failed == ["evaluate"] and (states.get("evaluate") == "rejected" or self._final_verdict(workflow)):
             return {"failure_class": "final", "category": "E_FINAL_ACCEPTANCE", "automatic_replan": False}
+        record = workflow.workspace / (stage + ".json")
+        if stage.endswith("_canary") and states.get(stage) == "failed" and record.exists() \
+                and read(record).get("refused") is False:
+            return {"failure_class": "infrastructure", "category": "E_CANARY", "automatic_replan": False,
+                    "stage_state": "failed", "negative_test": str(record),
+                    "reason": "the tool accepted a deliberately broken input; fix the tool before trusting what it measures"}
         # A tool that crashed, timed out or lost its runner. This includes an evaluator
         # that never produced a verdict: nothing was learned, so nothing is closed.
         return {"failure_class": "infrastructure",
@@ -344,7 +775,9 @@ class Campaign:
                 break
             if gate == "public_performance_gate" and task.get("objective"):
                 metric = task["objective"]["metric"]
-                objective = {"metric": metric, "value": read(measurements)[metric]}
+                paired = (value.get("paired") or {}).get(metric)
+                objective = ({"metric": metric, "value": paired["value"], "noise": paired["noise"]} if paired
+                             else {"metric": metric, "value": read(measurements)[metric], "noise": 0.0})
             if value.get("passed") is not True:
                 break
             passed += 1
@@ -528,6 +961,10 @@ class Campaign:
         if failure["failure_class"] == "infrastructure":
             state.update(accepted=False, failed_stages=result["failed_stages"],
                          next="fix the cause, then infra retry-stage; or infra resolve to abandon the candidate")
+        elif failure.get("category") == discipline.CATEGORY:
+            state.update(accepted=False, failed_stages=result["failed_stages"],
+                         next="fix what the gate reported, then infra retry-stage (it redoes implement); "
+                              "or infra resolve to abandon the candidate")
         return self._save(state)
 
     def _candidate_step(self, state, budget, remaining, interval, router=None):
@@ -612,6 +1049,10 @@ class Campaign:
         if kind == "candidate" and rounds < task["budget"].get("candidate_retries", 0):
             self._retry_candidate(proposal, workflow, failure, result, rounds)
             return None
+        if failure["category"] == discipline.CATEGORY:
+            # Nothing was measured, so nothing is concluded about the hypothesis: the candidate
+            # stays open for a corrected implementation instead of being closed as a dead end.
+            return self._stopped(failure, result, scope)
         verdict = {key: failure[key] for key in ("category", "automatic_replan", "public_feedback") if key in failure}
         self._close(proposal, workflow, {"accepted": False, **verdict})
         if kind == "final":
@@ -632,7 +1073,8 @@ class Campaign:
         archived = workflow.attempt_archive(gate) / "outputs" / (gate + ".json")
         evidence = {"category": failure["category"],
                     "public_feedback": {"path": str(archived), "sha256": failure["public_feedback"]["sha256"]}}
-        receipt = workflow.retry(start, reason="public gate failed: " + failure["category"], actor="campaign",
+        kind = "discipline" if failure["category"] == discipline.CATEGORY else "public"
+        receipt = workflow.retry(start, reason=kind + " gate failed: " + failure["category"], actor="campaign",
                                  evidence=evidence, campaign=True)
         self._audit({"action": "candidate-retry", "candidate_id": proposal["id"], "round": rounds + 2,
                      "actor": "campaign", **evidence, "attempts": receipt["attempts"]})
@@ -654,10 +1096,12 @@ class Campaign:
         actor = actor or operator()
         with self._lock():
             state = self._recoverable()
-            stage = stage or next(iter(state.get("failed_stages") or []), None)
+            # Re-running only the discipline gate would judge the same files again.
+            stage = stage or ("implement" if state.get("category") == discipline.CATEGORY
+                              else next(iter(state.get("failed_stages") or []), None))
             if stage is None:
                 raise ValueError("name the stage to retry")
-            if stage in infra.stage_ids(infra.shared_phases(self.frozen["task"])):
+            if stage in infra.stage_ids(infra.shared_phases(self.frozen["task"]), self.frozen["task"], self.frozen["tools"]):
                 if any((self.root / "candidates").glob("*/workflow.json")):
                     raise ValueError("candidates already pin the shared phases; start a new campaign")
                 workflow, scope = Workflow(self.root / SHARED), {"phase": SHARED}
@@ -692,7 +1136,8 @@ class Campaign:
         with self._lock():
             state = self._recoverable()
             active = state.get("active_candidate")
-            if state.get("status") != "needs_review" or state.get("failure_class") != "infrastructure" or not active:
+            stopped = state.get("failure_class") == "infrastructure" or state.get("category") == discipline.CATEGORY
+            if state.get("status") != "needs_review" or not stopped or not active:
                 raise ValueError("only a candidate stopped by an infrastructure failure can be abandoned")
             proposal = next(p for p in self.proposals() if p["id"] == active)
             resolution = {"action": "abandoned", "reason": reason, "actor": actor, "at": time.time()}
