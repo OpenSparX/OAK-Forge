@@ -33,7 +33,7 @@ flowchart TD
   E -->|失败| H[保留现场并复核]
 ```
 
-默认阶段：`inventory → reference → profile → hypothesis → implement → compile → deploy → public_quality → public_performance → evaluate`。编译部署任务省略 `implement`。平台清点和两项公开验证之后均有框架门槛。
+默认阶段：`inventory → reference → profile → hypothesis → implement → compile → deploy → public_quality → public_performance → evaluate`。编译部署任务省略 `implement`。平台清点和两项公开验证之后均有框架门槛。新项目的 `inventory`、`reference`、`profile` 在 Campaign 级只运行一次，每个候选从 `hypothesis` 开始（`task.json.shared_phases`）。
 
 - **探索层（A）**：实际编程 Agent 在注册 Worker 内提出和实现方案；假设包含技术、参数和可证伪的目标。框架不假定所有 Agent CLI 使用同一参数协议。
 - **知识层（B）**：按任务/平台元数据选择 Skill，按阶段注入上下文；先固定合同、找首个偏差，再优化。缺少适用性元数据的旧 Skill 进入待核对队列。
@@ -85,6 +85,8 @@ oak-forge infra plan --project ./my-infra
 | `project.json` | 本地 Skill 根目录、外部 Skill 的适用性元数据映射、资源锁配置 |
 | `AGENT_TASK.md` | 给接手 Agent 的领域任务说明 |
 
+每个文件的全部字段、占位符和默认值见 [配置与状态参考](docs/configuration.md)。
+
 真实项目需要 `workload`、`reference`、`io_contract` 三类资产清单。清单中应列出实际文件 SHA、输入/输出/状态及数据集身份；外部模型/SDK 大文件由项目管理，不进框架仓库。工具脚本及它依赖的静态文件须列入 `inputs`；候选生成的源码/二进制须列入阶段 `outputs`，框架才会验证其不可变身份。
 
 框架冻结已列出的文件，不递归验证资产清单内部引用。项目 Worker 必须核对清单中的每个实际文件，并将验证证据写入阶段输出。详细字段和输出协议见 [领域合同](docs/infra-contract.md) 与 [V81 接入](docs/npu-adapter.md)。
@@ -98,6 +100,8 @@ oak-forge infra status --campaign ./run-001
 # 在具体候选中获取本阶段的冻结上下文
 oak-forge context --workspace ./run-001/candidates/baseline --stage implement
 ```
+
+`infra status` 在冻结输入漂移或框架升级后仍可读取历史，并在 `integrity` 中列出漂移项；续跑需要输入完好。
 
 后台回执只表示 coordinator 已启动。主机、进程监督和存储仍需项目保障；本框架不提供跨主机高可用或真实 NPU 抢占。重启时在原路径运行 `infra run`；已完成阶段不重放，未知外部效果先复核。
 
@@ -118,7 +122,7 @@ oak-forge infra propose --campaign ./run-001 --file ./proposal.json
 oak-forge infra run --campaign ./run-001
 ```
 
-参数不得覆盖命令、目标、参考、预算或验收。公开数值/状态/性能失败可匹配策略；编译/部署错误、失联和未知效果需要诊断，不盲目切换优化策略。终验失败后该 Campaign 关闭自动调参，不能通过 `propose` 用终验数据修复。新的独立评测需要重新设计且保留历史结果。
+参数不得覆盖命令、目标、参考、预算或验收。公开数值/状态/性能失败可匹配策略；编译/部署错误、失联和未知效果需要诊断，不盲目切换优化策略。这类故障不关闭候选：排除后用 `oak-forge infra retry-stage --campaign ./run-001 --reason "..."` 在原 Campaign 重试该阶段，确认候选不可行时用 `infra resolve --action abandon-candidate` 放弃它。终验失败后该 Campaign 关闭自动调参，不能通过 `propose` 用终验数据修复。新的独立评测需要重新设计且保留历史结果。
 
 ## Skill 库
 
@@ -139,16 +143,17 @@ Skill 命中只表示知识适用性，不证明 SDK 兼容性或设备执行。
 
 ## 验收、证据与边界
 
-- 数值、状态、实际加速器覆盖、延迟和内存五项为必需门槛；项目可加任务专属指标。
+- 默认必需门槛是数值、状态、实际加速器覆盖、延迟和内存五项。项目可用 `acceptance.public` 声明自己的数值指标、阈值和失败类别，并在 `task.json.adapters` 注册其他后端。
+- 阶段进程只继承白名单内的环境变量，SDK 路径等需在 `env_passthrough` 中声明。
 - 测量必须绑定冻结协议 SHA 和 `target_device` / `cpu_protocol_fixture` 范围。真实测量还要附工作区内原始证据文件及 SHA，并进入阶段回执。
 - 验收器必须检查实际候选和放置/输出，不能只根据进程退出码填写布尔值。框架校验合同与证据身份，不独立证明测量诚实。
 - 独立 evaluator 是独立阶段/命令。需要对抗性保密时，项目另行配置独立账户、设备或服务；同一 OS 用户的目录不构成安全隔离。
 - Candidate outcome 进入内容寻址归档；原始日志、制品和独立评测回执保留于工作区。需整体迁移时连同工作区与已冻结输入保留，绝对路径不能随意移动。
-- `accepted_candidate` 表示本次遇到的首个满足固定约束的候选，不代表已穷举全局最优。优化质量取决于实际编程 Worker、Skill 和测量系统。
+- `accepted_candidate` 默认是本次遇到的首个满足固定约束的候选；配置 `task.json.objective` 后是已通过终验的候选里公开性能测量最优的一个。两者都不代表已穷举全局最优。优化质量取决于实际编程 Worker、Skill 和测量系统。
 
 ## 文档与开发
 
-[同事快速上手](docs/quickstart.md) · [接手 Agent](docs/agent-guide.md) · [Worker SDK](docs/worker-guide.md) · [领域合同](docs/infra-contract.md) · [运行时架构](docs/architecture.md) · [故障恢复](docs/recovery.md) · [实验溯源](docs/experiments.md) · [版本说明](docs/release-notes-v0.3.0.md)
+[架构设计说明](docs/design-overview.md) · [同事快速上手](docs/quickstart.md) · [接手 Agent](docs/agent-guide.md) · [Worker SDK](docs/worker-guide.md) · [领域合同](docs/infra-contract.md) · [配置与状态参考](docs/configuration.md) · [运行时架构](docs/architecture.md) · [故障恢复](docs/recovery.md) · [运行手册](docs/runbook.md) · [实验溯源](docs/experiments.md) · [v0.3.0 版本说明](docs/release-notes-v0.3.0.md) · [v0.3.0 之后的升级说明](docs/upgrade-notes.md)
 
 ```bash
 python -m unittest discover -s tests -p 'test_*.py' -v

@@ -40,11 +40,18 @@ def main():
     start = operations.add_parser("start")
     start.add_argument("--project", required=True)
     start.add_argument("--campaign", required=True)
-    for operation in ["run", "status", "context", "propose"]:
+    for operation in ["run", "status", "context", "propose", "retry-stage", "resolve"]:
         op = operations.add_parser(operation)
         op.add_argument("--campaign", required=True)
         if operation == "propose":
             op.add_argument("--file", required=True)
+        if operation == "retry-stage":
+            op.add_argument("--stage", help="defaults to the stage that stopped the campaign")
+        if operation == "resolve":
+            op.add_argument("--action", choices=["abandon-candidate"], required=True)
+        if operation in ("retry-stage", "resolve"):
+            op.add_argument("--reason", required=True, help="recorded in the campaign audit log")
+            op.add_argument("--actor", help="defaults to the current OS user")
         if operation == "context":
             context_options(op)
         if operation == "status":
@@ -52,6 +59,8 @@ def main():
         if operation == "run":
             op.add_argument("--timeout", type=float, default=86400)
             op.add_argument("--detach", action="store_true")
+            op.add_argument("--model", help="optional model that picks among eligible hypotheses; sees public results only")
+            op.add_argument("--base-url", default="https://api.deepseek.com")
     commands.add_parser("doctor", help="inspect local execution prerequisites without network/device access")
     plan = commands.add_parser("plan", help="freeze workflow, input and Skill hashes")
     plan.add_argument("manifest")
@@ -66,12 +75,19 @@ def main():
     status = commands.add_parser("status")
     status.add_argument("--workspace", required=True)
     status.add_argument("--since", help="poll with the previous decision cursor; use an empty cursor to start")
+    retry = commands.add_parser("retry", help="give a finished stage and its dependents a fresh attempt")
+    retry.add_argument("--workspace", required=True)
+    retry.add_argument("--stage", required=True)
+    retry.add_argument("--reason", required=True, help="recorded in the workspace attempt log")
+    retry.add_argument("--actor", default="operator")
     skill = commands.add_parser("skills")
     skill.add_argument("roots", nargs="*")
     context = commands.add_parser("context", help="emit a worker handoff with pinned Skill paths")
     context.add_argument("--workspace", required=True)
     context.add_argument("--stage", required=True)
     context.add_argument("--output", help="write a frozen JSON Worker handoff")
+    context.add_argument("--allow-drift", action="store_true",
+                         help="inspect history: report changed frozen inputs in the handoff instead of failing")
     context_options(context)
     accept = commands.add_parser("accept")
     accept.add_argument("--contract", required=True)
@@ -110,17 +126,26 @@ def main():
                     result = campaign.context(brief=args.brief)
                 elif args.operation == "propose":
                     result = campaign.propose(read(args.file))
+                elif args.operation == "retry-stage":
+                    result = campaign.retry_stage(args.stage, reason=args.reason, actor=args.actor)
+                elif args.operation == "resolve":
+                    result = campaign.resolve(args.action, reason=args.reason, actor=args.actor)
                 elif args.detach:
                     if sys.platform != "linux":
                         raise ValueError("campaign execution requires Linux")
+                    campaign.verify()
                     command = [sys.executable, "-m", "oak_forge", "infra", "run", "--campaign", str(campaign.root),
                                "--timeout", str(args.timeout)]
+                    if args.model:
+                        command += ["--model", args.model, "--base-url", args.base_url]
                     with (campaign.root / "coordinator.log").open("ab", buffering=0) as output:
                         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                                                 start_new_session=True, close_fds=True)
                     result = {"coordinator_started": True, "pid": proc.pid, "campaign": str(campaign.root)}
                 else:
-                    result = campaign.run(timeout_s=args.timeout)
+                    from .router import Router
+                    router = Router(args.model, args.base_url) if args.model else None
+                    result = campaign.run(timeout_s=args.timeout, router=router)
         elif args.command == "doctor":
             from .doctor import inspect
             result = inspect()
@@ -147,7 +172,7 @@ def main():
                 result = {"frozen": True, "workspace": str(workspace), "sha256": workflow.plan_sha}
             elif args.command == "context":
                 workflow = Workflow(workspace)
-                result = workflow.context(args.stage, brief=args.brief)
+                result = workflow.context(args.stage, brief=args.brief, strict=not args.allow_drift)
                 if args.output:
                     from .runtime.kernel import atomic_json
                     target = Path(args.output).resolve()
@@ -156,6 +181,13 @@ def main():
                     atomic_json(target, result)
             elif args.command == "status":
                 result = Workflow(workspace).snapshot()
+            elif args.command == "retry":
+                workflow = Workflow(workspace)
+                try:
+                    result = workflow.retry(args.stage, reason=args.reason, actor=args.actor)
+                finally:
+                    if workflow.kernel is not None:
+                        workflow.kernel.close()
             else:
                 if sys.platform != "linux":
                     raise ValueError("execution requires Linux; use plan/context/skills/accept on macOS")

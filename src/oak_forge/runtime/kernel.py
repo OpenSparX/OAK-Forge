@@ -21,6 +21,33 @@ from typing import Any, Iterator
 
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "stale", "interrupted"}
 KINDS = {"steer", "observe", "cancel"}
+# Variables a job needs to find its interpreter and tools. A job that declares
+# env_inherit receives only these patterns plus the names it lists.
+ENV_BASE = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_*", "TZ",
+            "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "LD_LIBRARY_PATH")
+ENV_NEVER = {"OAK_FORGE_API_KEY", "DEEPSEEK_API_KEY"}
+# How resources relate, as data. `requires`: a lease that is only valid together with
+# others. `implies`: leases added automatically. `yields_to`: wait while another queued
+# job wants one of these. The default keeps the original ADB device rules; a runtime
+# may be initialized with its own policy.
+DEFAULT_POLICY = {"requires": {"adb_sync": ["board"], "adb_control": ["board"]},
+                  "implies": {"adb_sync": ["adb_transport"], "adb_control": ["adb_transport"]},
+                  "yields_to": {"adb_sync": ["adb_control"]}}
+
+
+def checked_policy(policy: Any) -> dict[str, Any]:
+    if not isinstance(policy, dict) or set(policy) - {"requires", "implies", "yields_to"}:
+        raise RuntimeErrorCode("invalid_resource_policy")
+    for relation in policy.values():
+        if not isinstance(relation, dict) or any(
+                not isinstance(names, list) or any(not isinstance(n, str) for n in names)
+                for names in relation.values()):
+            raise RuntimeErrorCode("invalid_resource_policy")
+        for name, names in relation.items():
+            safe_name(name, "resource")
+            for other in names:
+                safe_name(other, "resource")
+    return policy
 _REGISTRY_LOCK = threading.RLock()
 _ROOT_LOCKS: dict[str, Any] = {}
 _LEASE_KERNELS: dict[str, Any] = {}
@@ -136,6 +163,13 @@ def alive(record: dict[str, Any] | None) -> bool:
         return False
 
 
+def inherited(name: str, patterns: list[str] | None) -> bool:
+    """Whether a job may inherit this variable; a trailing * matches a prefix. None keeps the legacy denylist."""
+    if name.startswith("NPU_RUNTIME_") or name in ENV_NEVER:
+        return False
+    return patterns is None or any(name == p or (p.endswith("*") and name.startswith(p[:-1])) for p in patterns)
+
+
 def read_json(path: pathlib.Path, default: Any = None) -> Any:
     try:
         return json.loads(path.read_text())
@@ -161,7 +195,7 @@ class Kernel:
 
     @classmethod
     def initialize(cls, root: str, resources: dict[str, str] | None = None,
-                   serial: str = "unspecified") -> "Kernel":
+                   serial: str = "unspecified", policy: dict[str, Any] | None = None) -> "Kernel":
         directory = pathlib.Path(absolute(root, "root"))
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(directory / "initialization.lock", "a+") as lock:
@@ -170,12 +204,16 @@ class Kernel:
             wanted = {"schema_version": 1, "host": host_identity(), "serial": serial,
                       "resources": {safe_name(k, "resource"): absolute(v, "resource")
                                     for k, v in (resources or {}).items()}}
+            if policy is not None:
+                wanted["policy"] = checked_policy(policy)
             if config.exists():
                 old = read_json(config)
                 if old["host"] != wanted["host"]:
                     raise RuntimeErrorCode("host_mismatch")
                 if resources is not None and old["resources"] != wanted["resources"]:
                     raise RuntimeErrorCode("resource_config_immutable")
+                if policy is not None and old.get("policy", DEFAULT_POLICY) != policy:
+                    raise RuntimeErrorCode("policy_config_immutable")
                 if old["serial"] != serial:
                     raise RuntimeErrorCode("serial_config_immutable")
             else:
@@ -318,6 +356,40 @@ class Kernel:
                     _TRANSACTION_LOCAL.roots = active
                     fcntl.flock(fd, fcntl.LOCK_UN)
 
+    @contextlib.contextmanager
+    def reading(self) -> Iterator[sqlite3.Connection]:
+        """A read-only view under a shared lock: no write transaction, no directory fsync.
+
+        Status polls and event reads coexist; writers still take the exclusive lock,
+        so a reader never observes a transaction in progress.
+        """
+        self._open_lock_fd()
+        with self._local_lock:
+            active = getattr(_TRANSACTION_LOCAL, "roots", set())
+            if str(self.root) in active:
+                raise RuntimeErrorCode("nested_transaction_not_supported")
+            fd = self._open_lock_fd()
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            active = set(active)
+            active.add(str(self.root))
+            _TRANSACTION_LOCAL.roots = active
+            db = None
+            try:
+                db = sqlite3.connect(self.root / "state.sqlite", timeout=10, isolation_level=None)
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA busy_timeout=10000")
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                yield db
+            finally:
+                try:
+                    if db is not None:
+                        db.close()
+                finally:
+                    active.remove(str(self.root))
+                    _TRANSACTION_LOCAL.roots = active
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
     @staticmethod
     def event(db: sqlite3.Connection, kind: str, job_id: str | None, value: Any) -> int:
         cursor = db.execute("INSERT INTO events(at,kind,job_id,value) VALUES(?,?,?,?)",
@@ -404,19 +476,32 @@ class Kernel:
             raise RuntimeErrorCode("invalid_environment")
         if any(k.startswith("NPU_RUNTIME_") for k in result["env"]):
             raise RuntimeErrorCode("reserved_environment")
+        if "env_inherit" in result:
+            names = result["env_inherit"]
+            if not isinstance(names, list) or any(not isinstance(n, str) or not n or "\0" in n or "=" in n for n in names):
+                raise RuntimeErrorCode("invalid_env_inherit")
+            result["env_inherit"] = sorted(set(names))
         requested = result.get("resources", [])
         if not isinstance(requested, list) or any(name not in self.config["resources"] for name in requested):
             raise RuntimeErrorCode("unknown_resource")
-        if "adb_sync" in requested or "adb_control" in requested:
-            if "board" not in requested:
-                raise RuntimeErrorCode("adb_requires_board_lease")
-            if "adb_transport" not in self.config["resources"]:
-                raise RuntimeErrorCode("adb_transport_not_configured")
-            requested = requested + ["adb_transport"]
+        policy = self.config.get("policy", DEFAULT_POLICY)
+        for name in list(requested):
+            missing = [n for n in policy.get("requires", {}).get(name, []) if n not in requested]
+            if missing:
+                raise RuntimeErrorCode("resource_requires_lease", name + " needs " + ",".join(missing))
+            for extra in policy.get("implies", {}).get(name, []):
+                if extra not in self.config["resources"]:
+                    raise RuntimeErrorCode("implied_resource_not_configured", extra)
+                requested = requested + [extra]
         result["resources"] = sorted(set(requested))
         result["timeout_s"] = float(result.get("timeout_s", 7200))
         if not 0 < result["timeout_s"] <= 7 * 86400:
             raise RuntimeErrorCode("invalid_timeout")
+        if "queue_timeout_s" in result:
+            # How long the job may wait for its leases; a job that never started has no side effects.
+            result["queue_timeout_s"] = float(result["queue_timeout_s"])
+            if not 0 < result["queue_timeout_s"] <= 7 * 86400:
+                raise RuntimeErrorCode("invalid_queue_timeout")
         if result.get("candidate_id"):
             safe_name(result["candidate_id"], "candidate")
             if not isinstance(result.get("revision"), int):
@@ -481,7 +566,7 @@ class Kernel:
             threading.Thread(target=supervisor.wait, daemon=True).start()
 
     def status(self, job_id: str | None = None) -> Any:
-        with self.transaction() as db:
+        with self.reading() as db:
             if job_id is None:
                 return [self._get(db, row["id"]) for row in db.execute("SELECT id FROM jobs ORDER BY created")]
             result = self._get(db, safe_name(job_id, "job"))
@@ -496,7 +581,7 @@ class Kernel:
             return result
 
     def events(self, after: int = 0, job_id: str | None = None) -> list[dict[str, Any]]:
-        with self.transaction() as db:
+        with self.reading() as db:
             where, args = ("seq>?", [after]) if job_id is None else ("seq>? AND job_id=?", [after, job_id])
             return [{**dict(r), "value": json.loads(r["value"])} for r in db.execute(
                 "SELECT * FROM events WHERE " + where + " ORDER BY seq LIMIT 2000", args)]
@@ -543,7 +628,7 @@ class Kernel:
                     self.event(db, "message.steer.acked", job_id, {"message_id": message_id})
 
     def pending_steering(self, job_id: str) -> list[dict[str, Any]]:
-        with self.transaction() as db:
+        with self.reading() as db:
             return [{**dict(r), "payload": json.loads(r["payload"])} for r in db.execute(
                 "SELECT * FROM outbox WHERE job_id=? AND kind='steer' AND status='pending' ORDER BY created,id",
                 (job_id,))]
@@ -627,20 +712,25 @@ class Kernel:
         # Retry the whole set, releasing partial acquisitions: control priority must
         # never retain board while waiting for a control job that itself needs board.
         names = sorted(spec["resources"], key=lambda name: self.config["resources"][name])
+        policy = self.config.get("policy", DEFAULT_POLICY)
+        yields = {other for name in names for other in policy.get("yields_to", {}).get(name, [])}
+        deadline = time.monotonic() + spec["queue_timeout_s"] if "queue_timeout_s" in spec else None
         while True:
             held: list[tuple[str, int]] = []
             if self._cancelled(job_id):
                 raise RuntimeErrorCode("cancelled_while_queued")
-            with self.transaction() as db:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeErrorCode("resource_wait_timeout")
+            with self.reading() as db:
                 if not self._current(db, spec):
                     raise RuntimeErrorCode("stale_revision")
                 if not self._attempt_current(db, spec):
                     raise RuntimeErrorCode("stale_attempt")
-            if "adb_sync" in names:
-                with self.transaction() as db:
-                    controls = [json.loads(r["spec"]) for r in db.execute(
+            if yields:
+                with self.reading() as db:
+                    waiting = [json.loads(r["spec"]) for r in db.execute(
                         "SELECT spec FROM jobs WHERE status IN ('queued','launching','waiting_resources') AND id<>?", (job_id,))]
-                if any("adb_control" in x["resources"] for x in controls):
+                if any(yields & set(x["resources"]) for x in waiting):
                     time.sleep(0.1)
                     continue
             try:
@@ -775,8 +865,7 @@ class Kernel:
                 nonce = secrets.token_hex(32)
                 claims = {name: {"fd": fd, "dev": os.fstat(fd).st_dev, "ino": os.fstat(fd).st_ino}
                           for name, fd in held}
-                env = {k: v for k, v in os.environ.items() if not k.startswith("NPU_RUNTIME_")
-                       and k not in {"OAK_FORGE_API_KEY", "DEEPSEEK_API_KEY"}}
+                env = {k: v for k, v in os.environ.items() if inherited(k, spec.get("env_inherit"))}
                 temporary = directory / "tmp"
                 temporary.mkdir(exist_ok=True)
                 env["TMPDIR"] = str(temporary)
@@ -848,7 +937,9 @@ class Kernel:
                     except BaseException as stopping:
                         cleanup_error = str(stopping)
                 code = error.code if isinstance(error, RuntimeErrorCode) else type(error).__name__
-                outcome = "cancelled" if code == "cancelled_while_queued" else "stale" if code in {"stale_revision", "stale_attempt"} else "failed"
+                outcome = ("cancelled" if code == "cancelled_while_queued"
+                           else "stale" if code in {"stale_revision", "stale_attempt"}
+                           else "timed_out" if code == "resource_wait_timeout" else "failed")
                 self._finish(job_id, outcome, {"error_code": code, "error": str(error), "cleanup_error": cleanup_error})
             finally:
                 for _, fd in held:

@@ -74,7 +74,7 @@ def main():
         command("init", str(real))
         assert not command("infra", "plan", "--project", str(real))["ready"]
         command("infra", "start", "--project", str(real), "--campaign", str(root / "blocked"), expected=2)
-        for workspace in (workspace, bad_workspace, *sorted((campaign / "candidates").iterdir())):
+        for workspace in (workspace, bad_workspace, campaign / "shared", *sorted((campaign / "candidates").iterdir())):
             kernel = Kernel(str(workspace / "runtime"))
             try:
                 deadline = time.monotonic() + 15

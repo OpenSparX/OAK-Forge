@@ -37,10 +37,10 @@ ctx.output("build_receipt", {"command_receipt": receipt["receipt_path"]})
 
 将外部 Agent CLI 放入 argv，或写 adapter 通过 `command` 调用。用任务文件和 `context` handoff 提供目标及输入输出合同。真实 CLI flags 由所用 Agent 产品决定，框架不假定统一的 prompt/output 参数。
 
-候选写到指定位置，Evaluator 保留独立实现。执行新源码前创建下一轮冻结计划。Router Key 不继承给 Worker；外部编程 Agent 使用自己的受控授权配置，不把凭据写入 argv 或 manifest。
+候选写到指定位置，Evaluator 保留独立实现。执行新源码前创建下一轮冻结计划。Worker 只继承基础白名单和 manifest 中 `env_passthrough` 声明的环境变量，Router Key 始终不继承；外部编程 Agent 使用自己的受控授权配置，不把凭据写入 argv 或 manifest。
 
 Python 以外的工具可由 `examples/command_worker.py --command-id NAME -- TOOL ARG...` 包装。它只保存回执，不生成候选测量，也不将退出 0 变成质量通过。
 
 ## v0.3 领域 Worker
 
-在领域项目中，`ctx.handoff()` 提供包含 Infra 任务、假设和上游回执的完整交接。把交接内容送给编程 Agent 时可用 `ctx.handoff(brief=True)`。编程阶段生成源码，后续阶段消费已登记的输出。外部工具需要核对上下游产物身份。阶段输出 ID、argv 占位符、原始测量证据和终验约束见 [领域合同](infra-contract.md)。
+在领域项目中，`ctx.handoff()` 提供包含 Infra 任务、假设和上游回执的完整交接。`attempt` 是本阶段的第几次尝试；大于 1 时 `retries` 列出每次重试的原因，候选内重试还带上一轮公开门槛反馈的路径和 SHA。`infra.shared` 和 `infra.parent` 给出共享阶段与父候选的回执身份，消费前按其中的 SHA 核对。把交接内容送给编程 Agent 时可用 `ctx.handoff(brief=True)`。编程阶段生成源码，后续阶段消费已登记的输出。外部工具需要核对上下游产物身份。阶段输出 ID、argv 占位符、原始测量证据和终验约束见 [领域合同](infra-contract.md)。

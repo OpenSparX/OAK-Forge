@@ -7,6 +7,7 @@ oak-forge infra status --campaign /path/to/campaign
 oak-forge infra context --campaign /path/to/campaign
 oak-forge context --workspace /path/to/campaign/candidates/ID --stage implement
 oak-forge jobs --root /path/to/campaign/candidates/ID/runtime status
+oak-forge infra retry-stage --campaign /path/to/campaign --reason "故障原因与处理"
 ```
 
 确认任务类型、实际平台/SDK、数值/状态合同、参考资产、测量口径与剩余预算。读当前阶段选中的 Skill；适用性未知项先确认，不复用另一平台的常量或模型 shape。
@@ -18,13 +19,16 @@ oak-forge jobs --root /path/to/campaign/candidates/ID/runtime status
 | paused | 原路径恢复，预算不重置 |
 | 公开数值/状态失败 | 沿链路找首个偏差，用公开诊断数据注册新 hypothesis |
 | 公开性能失败 | 核对计时与放置，提出有证据的优化 hypothesis |
-| 编译/部署/平台/证据故障 | 读原始回执，核对外部效果，停止盲目参数搜索 |
-| E_FINAL_ACCEPTANCE | 保留终验失败，不把 held-out 输出变成调参数据 |
+| 编译/部署/平台/证据故障（`failure_class: infrastructure`） | 读原始回执，核对外部效果，停止盲目参数搜索。排除故障后 `infra retry-stage`；确认候选不可行时 `infra resolve --action abandon-candidate` |
+| E_COORDINATOR | 协调器自身出错，候选未被判定。排除原因后原路径 `infra run` |
+| 状态带 `integrity` | 冻结输入已漂移或框架已升级。历史可读，不能续跑；恢复 `integrity.drift` 列出的文件，或创建新 Campaign |
+| 阶段 timed_out 且 `error_code` 为 `resource_wait_timeout` | 没等到资源租约，进程未启动。确认占用者后 `infra retry-stage` |
+| E_FINAL_ACCEPTANCE | 保留终验失败，不把 held-out 输出变成调参数据，不重试 evaluate |
 | completed / accepted true | 核对独立评测、资产/源码 SHA、范围后交付 |
 
-实现 Worker 可调用真实编程 Agent。将生成源码/二进制声明为阶段 outputs，固定驱动脚本放 inputs。新假设走 `infra propose`，不能改变同 Campaign 的参考、平台、阈值或预算。当前控制器只选择已注册策略，不自行编写源码。
+实现 Worker 可调用真实编程 Agent。将生成源码/二进制声明为阶段 outputs，固定驱动脚本放 inputs。新假设走 `infra propose`，coordinator 运行期间也可注册，不能改变同 Campaign 的参考、平台、阈值或预算。用 `parent` 指明在哪个候选的基础上修改，用 `priority` 指明先试哪个。`infra context` 的 `shared` 给出 Campaign 级 inventory/reference/profile 的输出，`candidates` 和 `state.best_candidate` 给出已关闭候选的公开结果。当前控制器只选择已注册策略，不自行编写源码。
 
-角色与目录不提供对抗性隔离；需要保密终验时配置独立账户/评测服务。不要为排错读取终验私有数据再自动修复。
+角色与目录不提供对抗性隔离；需要保密终验时配置独立账户/评测服务，接入方式见 [领域合同](infra-contract.md) 的“环境变量与评测隔离”。不要为排错读取终验私有数据再自动修复。
 
 交付包含 Campaign/Workflow SHA、候选 ID、实现/产物 SHA、原始命令与评测回执、数值/状态/性能范围和未验证项。`experience.json` 只是待评审草稿；不能自动晋升为已验证 Skill。CPU fixture、真实设备和历史 A/B/C 结果分开报告。
 

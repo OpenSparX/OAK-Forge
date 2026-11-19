@@ -14,11 +14,13 @@
 |---|---|---|
 | execution_ready false | 当前主机缺少 Linux 执行前提 | 换到固定 Linux 执行器；doctor 不探测远端 |
 | workspace already frozen | 已有不可变计划 | 同一 workspace run 恢复，或新建 workspace |
-| pinned input / Skill drift | 冻结后输入改变 | 保留旧记录，新候选重新冻结 |
-| waiting_resources | 请求的合作资源尚未释放 | 检查同锁使用者，保留排队证据 |
+| pinned input / Skill drift | 冻结后输入改变 | 保留旧记录，新候选重新冻结。`infra status` 的 `integrity.drift` 和 `context --allow-drift` 列出具体文件 |
+| waiting_resources | 请求的合作资源尚未释放 | 检查同锁使用者，保留排队证据。设了 `queue_timeout_s` 时超时后记为 timed_out |
 | failed | 工具失败或执行器异常 | 查看退出码和 stderr，不只看最后一行 |
 | rejected | 独立评测不达标 | 保留失败；不把独立终验作为自动调参反馈 |
-| orphaned / interrupted | runner/child 归属或执行结果不确定 | 先核实外部效果，不自动重放 |
+| invalid_output | 退出码为 0 但声明的输出缺失或无法解析 | 修复工具或环境后显式重试该阶段 |
+| E_COORDINATOR | 协调器自身读状态或核验出错，没有阶段被判定失败 | 排除原因后同一 workspace run |
+| orphaned / interrupted | runner/child 归属或执行结果不确定 | 先核实外部效果，不自动重放；进程结束后可显式重试该阶段 |
 | paused | coordinator 本次时间上限到达 | jobs 可继续；同一 workspace run 接管调度 |
 | completed + accepted null | 未配置独立验收合同 | 可报告流程完成，不能报告质量验收通过 |
 

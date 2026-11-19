@@ -12,6 +12,7 @@ def main():
     init = sub.add_parser("init")
     init.add_argument("--resources", help="JSON file mapping resource names to absolute lock paths")
     init.add_argument("--serial", default="unspecified")
+    init.add_argument("--policy", help="JSON file with requires/implies/yields_to resource relations")
     submit = sub.add_parser("submit")
     submit.add_argument("--spec", required=True, help="JSON spec file")
     submit.add_argument("--no-launch", action="store_true")
@@ -56,7 +57,8 @@ def main():
     try:
         if args.command == "init":
             resources = json.load(open(args.resources)) if args.resources else None
-            kernel = Kernel.initialize(args.root, resources, args.serial)
+            policy = json.load(open(args.policy)) if args.policy else None
+            kernel = Kernel.initialize(args.root, resources, args.serial, policy)
             result = {"initialized": True, "root": str(kernel.root), "config": kernel.config}
         else:
             kernel = Kernel(args.root)

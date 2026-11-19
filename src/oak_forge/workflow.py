@@ -1,16 +1,31 @@
 """Pinned DAG, resumable receipts and independent evaluator contracts."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
 
 from . import goal, skills
 from .acceptance import check
-from .runtime.kernel import Kernel, RuntimeErrorCode, TERMINAL, atomic_json, digest, safe_name, owner, alive
+from .runtime.kernel import (ENV_BASE, Kernel, RuntimeErrorCode, TERMINAL, atomic_json, checked_policy, digest,
+                             fsync_dir, read_json, safe_name, owner, alive)
+
+# Storage and SQLite hiccups say nothing about a stage; the coordinator looks again.
+TRANSIENT = (OSError, sqlite3.Error)
+TRANSIENT_RETRIES = 3
+# Between full passes a tick trusts an unchanged inode/size/mtime/ctime instead of
+# re-reading every pinned byte. Bytes are always re-read on the first tick, at least
+# this often, before a workflow is reported completed, and by the kernel before each job.
+FULL_VERIFY_S = 300
+
+
+class StageOutputError(ValueError):
+    """A job exited zero without the outputs it declared; the failure belongs to that stage."""
 
 
 def expand(value, workspace: Path):
@@ -23,7 +38,16 @@ def expand(value, workspace: Path):
     return value
 
 
+def passthrough(value) -> list:
+    if not isinstance(value, list) or any(not isinstance(n, str) or not n or "=" in n for n in value):
+        raise ValueError("env_passthrough must list environment variable names")
+    return value
+
+
 def validate(plan: dict) -> None:
+    passthrough(plan.get("env_passthrough", []))
+    if "resource_policy" in plan:
+        checked_policy(plan["resource_policy"])
     if plan.get("template"):
         raise ValueError("configure all template values and remove template: true before freezing")
     if plan.get("schema_version") != 1:
@@ -45,6 +69,17 @@ def validate(plan: dict) -> None:
             raise ValueError("argv array required")
         if "acceptance" in stage and stage.get("role") != "evaluator":
             raise ValueError("acceptance must belong to an evaluator stage")
+        retries = stage.get("retries", 0)
+        if type(retries) is not int or not 0 <= retries <= 5:
+            raise ValueError("stage retries must be 0..5")
+        if retries and "acceptance" in stage:
+            raise ValueError("an evaluator stage is never retried automatically")
+        passthrough(stage.get("env_passthrough", []))
+        wait = stage.get("queue_timeout_s", 1)
+        if type(wait) not in (int, float) or not 0 < wait <= 7 * 86400:
+            raise ValueError("queue_timeout_s must be a positive number of seconds")
+        if "stdout_output" in stage and stage["stdout_output"] not in {o.get("id") for o in stage.get("outputs", [])}:
+            raise ValueError("stdout_output must name a declared output")
         for output in stage.get("outputs", []):
             safe_name(output["id"], "artifact")
             if len(output["id"]) > 48:
@@ -64,6 +99,10 @@ def validate(plan: dict) -> None:
     calls = plan.get("max_router_calls", 20)
     if type(calls) is not int or not 1 <= calls <= 1000:
         raise ValueError("max_router_calls must be 1..1000")
+    # Stages of a pinned upstream workflow that a goal contract may still name.
+    external = plan.get("external_stages", [])
+    if not isinstance(external, list) or any(safe_name(name, "stage") in ids for name in external):
+        raise ValueError("external stages must not repeat workflow stages")
 
 
 class Workflow:
@@ -80,7 +119,7 @@ class Workflow:
                 raise ValueError("active goal contract must be outside the workspace")
             if expected_goal_sha is not None and binding["sha256"] != expected_goal_sha:
                 raise ValueError(goal.STALE["reason"])
-            goal.validate_stages(binding, plan["stages"])
+            goal.validate_stages(binding, plan["stages"], plan.get("external_stages", []))
             plan["goal_binding"] = binding
         workspace.mkdir(parents=True, exist_ok=True)
         with (workspace / "setup.lock").open("a+") as lock:
@@ -104,8 +143,8 @@ class Workflow:
                     if not path.is_relative_to(workspace):
                         raise ValueError("output must be inside workspace")
                     relative = path.relative_to(workspace)
-                    if str(relative) in {"workflow.json", "freeze.json", "result.json", "setup.lock",
-                                         "coordinator.lock", "coordinator.json", "coordinator.log"} or relative.parts[0] in {"runtime", "receipts", "decisions"}:
+                    if str(relative) in {"workflow.json", "freeze.json", "result.json", "setup.lock", "attempts.json",
+                                         "coordinator.lock", "coordinator.json", "coordinator.log"} or relative.parts[0] in {"runtime", "receipts", "decisions", "attempts"}:
                         raise ValueError("output overlaps framework state")
                     output["path"] = str(path)
                 if "acceptance" in stage:
@@ -128,6 +167,7 @@ class Workflow:
         self.goal_binding = self.plan.get("goal_binding")
         self.task = "flow-" + self.plan_sha[:20]
         self.kernel = None
+        self._seen, self._full_at, self._full = {}, None, True
 
     def _open(self):
         if sys.platform != "linux":
@@ -135,7 +175,8 @@ class Workflow:
         if self.kernel is None:
             self.kernel = Kernel.initialize(str(self.workspace / "runtime"),
                                             self.plan.get("resources", {}),
-                                            self.plan.get("device_serial", "unspecified"))
+                                            self.plan.get("device_serial", "unspecified"),
+                                            self.plan.get("resource_policy"))
             artifacts = [{"path": str(self.workspace / "workflow.json"), "sha256": self.plan_sha}]
             artifacts += [item for stage in self.plan["stages"] for item in stage.get("inputs", [])]
             artifacts += [{"path": item["path"], "sha256": item["sha256"]}
@@ -151,24 +192,194 @@ class Workflow:
             self.kernel.register_candidate(self.task, self.task, 1, {"artifacts": artifacts})
         return self.kernel
 
-    def _pins(self):
-        if digest(self.workspace / "workflow.json") != self.plan_sha:
-            raise ValueError("frozen workflow drift")
-        skills.verify(self.plan.get("skill_snapshot", []))
+    def _same(self, path, wanted, full=True):
+        """Does a frozen file still have its SHA? See FULL_VERIFY_S for when bytes are re-read."""
+        stat = os.stat(path)
+        signature, key = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns), str(path)
+        if not full and self._seen.get(key) == (signature, wanted):
+            return True
+        same = digest(path) == wanted
+        self._seen.pop(key, None)
+        # A file written moments ago could change again within the timestamp granularity
+        # without its signature changing, so only a settled file earns the fast path.
+        if same and time.time_ns() - stat.st_mtime_ns > 2_000_000_000:
+            self._seen[key] = (signature, wanted)
+        return same
+
+    def drift(self, full=True, tolerant=True, snapshot=None, inputs=True):
+        """Frozen files that no longer match: the plan, Skills and pinned stage inputs.
+
+        Inspection is tolerant and lists everything, a missing file included.
+        Execution is not: it stops at the first drift and lets I/O errors surface.
+        """
         expected = {}
-        for stage in self.plan["stages"]:
+        for stage in self.plan["stages"] if inputs else []:
             for item in stage.get("inputs", []):
-                if item["path"] in expected and expected[item["path"]] != item["sha256"]:
+                if expected.setdefault(item["path"], item["sha256"]) != item["sha256"]:
                     raise ValueError("conflicting input identities")
-                expected[item["path"]] = item["sha256"]
-        for path, wanted in expected.items():
-            if digest(path) != wanted:
-                raise ValueError("pinned input drift: " + path)
+        checks = [(self.workspace / "workflow.json", self.plan_sha, "frozen workflow drift")]
+        checks += [(item["path"], item["sha256"], "Skill content changed: " + item["name"])
+                   for item in (self.plan.get("skill_snapshot", []) if snapshot is None else snapshot)]
+        checks += [(path, wanted, "pinned input drift: " + path) for path, wanted in expected.items()]
+        found = []
+        for path, wanted, message in checks:
+            try:
+                same = self._same(path, wanted, full)
+            except OSError:
+                if not tolerant:
+                    raise
+                same = False
+            if not same:
+                found.append(message)
+                if not tolerant:
+                    break
+        return found
 
-    def _job(self, stage):
-        return self.task + "-" + stage["id"]
+    def _pins(self, full=True):
+        found = self.drift(full, tolerant=False)
+        if found:
+            raise ValueError(found[0])
 
-    def context(self, stage_id: str, *, brief=None) -> dict:
+    def cancel_queued(self, reason):
+        """Cancel current jobs still waiting to start. Work that is executing is left to its own timeout."""
+        if sys.platform != "linux" or not (self.workspace / "runtime/config.json").exists():
+            return []
+        # Open the existing runtime as it is: cancelling must work even if frozen inputs have drifted.
+        kernel, numbers, cancelled = Kernel(str(self.workspace / "runtime")), self._attempts()["stages"], []
+        try:
+            jobs = {job["id"]: job for job in kernel.status()}
+            for stage in self.plan["stages"]:
+                job = jobs.get(self._job(stage, numbers))
+                if job and job["status"] in {"queued", "launching", "waiting_resources"}:
+                    kernel.cancel(job["id"], "queued." + job["id"], reason)
+                    cancelled.append(stage["id"])
+        finally:
+            kernel.close()
+        return cancelled
+
+    def _attempts(self):
+        return read_json(self.workspace / "attempts.json") or {"schema_version": 1, "stages": {}, "log": []}
+
+    def _job(self, stage, numbers=None):
+        # The first attempt keeps the historical job id; a retry is a new kernel attempt.
+        number = (self._attempts()["stages"] if numbers is None else numbers).get(stage["id"], 1)
+        return self.task + "-" + stage["id"] + ("" if number == 1 else ".a" + str(number))
+
+    def retries(self):
+        """Audit log of superseded attempts: who retried which stage, when and why."""
+        return self._attempts()["log"]
+
+    def attempt_archive(self, stage_id, number=None):
+        """Where an attempt's receipt and outputs are kept once it is superseded."""
+        number = self._attempts()["stages"].get(stage_id, 1) if number is None else number
+        return self.workspace / "attempts" / stage_id / ("a" + str(number))
+
+    def _dependents(self, stage_id):
+        affected = {stage_id}
+        while True:
+            more = {stage["id"] for stage in self.plan["stages"]
+                    if stage["id"] not in affected and affected & set(stage.get("needs", []))}
+            if not more:
+                return [stage for stage in self.plan["stages"] if stage["id"] in affected]
+            affected |= more
+
+    def _archive(self, stage, number):
+        folder = self.attempt_archive(stage["id"], number)
+        moves = [(self.workspace / "receipts" / (stage["id"] + ".json"), folder / "receipt.json")]
+        for item in stage.get("outputs", []):
+            source = Path(item["path"])
+            moves.append((source, folder / "outputs" / source.relative_to(self.workspace)))
+        for source, target in moves:
+            # Idempotent: a repeated pass never overwrites history with newer bytes.
+            if source.is_file() and not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(source, target)
+                fsync_dir(target.parent)
+                fsync_dir(source.parent)
+
+    def _recover(self):
+        """Finish moving superseded receipts and outputs aside after an interrupted retry."""
+        state = self._attempts()
+        if all(entry.get("archived") for entry in state["log"]):
+            return
+        stages = {stage["id"]: stage for stage in self.plan["stages"]}
+        for entry in state["log"]:
+            if not entry.get("archived"):
+                for name, number in entry["superseded"].items():
+                    self._archive(stages[name], number)
+                entry["archived"] = True
+        atomic_json(self.workspace / "attempts.json", state)
+
+    def _supersede(self, stage_id, jobs, *, reason, actor, evidence=None):
+        state = self._attempts()
+        superseded = {}
+        for stage in self._dependents(stage_id):
+            job = jobs.get(self._job(stage, state["stages"]))
+            if job is None:
+                continue
+            if job["status"] not in TERMINAL:
+                raise ValueError("stage still active or orphaned; stop its process before a retry: " + stage["id"])
+            receipt = read_json(self.workspace / "receipts" / (stage["id"] + ".json"))
+            if receipt and receipt.get("acceptance") is not None and not receipt.get("passed"):
+                # Re-running a rejected evaluation, or the work it judged, would tune on its verdict.
+                raise ValueError("an evaluator's rejection is final; changed work needs a new workspace: " + stage["id"])
+            superseded[stage["id"]] = state["stages"].get(stage["id"], 1)
+        if stage_id not in superseded:
+            raise ValueError("stage has not run; nothing to retry: " + stage_id)
+        entry = {"at": time.time(), "stage": stage_id, "reason": reason, "actor": actor,
+                 "superseded": superseded, "archived": False}
+        if evidence:
+            entry["evidence"] = evidence
+        numbers = {**state["stages"], **{name: number + 1 for name, number in superseded.items()}}
+        for stage in self.plan["stages"]:
+            if stage["id"] in superseded and self._job(stage, numbers) in jobs:
+                raise ValueError("retry job id collides with an existing job: " + stage["id"])
+        state["stages"] = numbers
+        state["log"].append(entry)
+        # The new attempt numbers are durable before any file moves; _recover rolls forward.
+        atomic_json(self.workspace / "attempts.json", state)
+        self._recover()
+        return {"stage": stage_id, "attempts": {name: numbers[name] for name in superseded},
+                "archive": {name: str(self.attempt_archive(name, number)) for name, number in superseded.items()}}
+
+    @contextmanager
+    def _exclusive(self):
+        lock = (self.workspace / "coordinator.lock").open("a+")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise ValueError("workflow coordinator already running") from None
+        with lock:
+            yield
+
+    def retry(self, stage_id, *, reason, actor="operator", evidence=None, campaign=False):
+        """Supersede a finished stage and its dependents with fresh kernel attempts.
+
+        Earlier jobs stay in the kernel and their receipts and outputs move to
+        attempts/. Nothing is retried while a process of the old attempt may live.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("retry reason required")
+        if self.plan.get("infra") and not campaign:
+            # Only the campaign knows whether independent evaluation has started or spoken.
+            raise ValueError("campaign workspace: use infra retry-stage")
+        if all(stage["id"] != stage_id for stage in self.plan["stages"]):
+            raise ValueError("unknown stage: " + stage_id)
+        with self._exclusive():
+            if not goal.current(self.goal_binding):
+                raise ValueError(goal.STALE["reason"])
+            kernel = self._open()
+            kernel.reconcile()
+            self._recover()
+            jobs = {job["id"]: job for job in kernel.status()}
+            receipt = self._supersede(stage_id, jobs, reason=reason, actor=actor, evidence=evidence)
+            atomic_json(self.workspace / "result.json",
+                        {"status": "paused", "reason": "stage retry registered; run to continue"})
+        return receipt
+
+    def context(self, stage_id: str, *, brief=None, strict=True) -> dict:
+        """A stage handoff. Workers get a strict one; `strict=False` reports drift for inspecting history."""
         brief = bool(self.goal_binding) if brief is None else brief
         stage = next((s for s in self.plan["stages"] if s["id"] == stage_id), None)
         if stage is None:
@@ -186,6 +397,10 @@ class Workflow:
                           "Do not modify frozen inputs, evaluator or acceptance thresholds",
                           "Create a new workspace for a changed implementation",
                           "Report actual tool receipts and uncertainty; exit zero is not acceptance"]}
+        attempts = self._attempts()
+        handoff["attempt"] = attempts["stages"].get(stage_id, 1)
+        if handoff["attempt"] > 1:
+            handoff["retries"] = [entry for entry in attempts["log"] if stage_id in entry["superseded"]]
         if contract:
             state = self._result()
             evidence = state.get("requirement_evidence", {})
@@ -194,12 +409,15 @@ class Workflow:
                            open_requirements={key: value for key, value in contract["requirements"].items()
                                               if key not in evidence})
         paths = {name: self.workspace / "receipts" / (name + ".json") for name in stage.get("needs", [])}
+        found = self.drift(tolerant=not strict, snapshot=snapshot, inputs=not brief)
+        if found and strict:
+            raise ValueError(found[0])
+        if found:
+            handoff["integrity"] = {"ok": False, "drift": found}
         if brief:
-            skills.verify(snapshot)
             return {**handoff, "view": "brief", "workflow": str(self.workspace / "workflow.json"),
                     "stage": {key: stage[key] for key in ("id", "role", "domain_phase", "needs") if key in stage},
                     "upstream_receipts": {name: str(path) if path.is_file() else None for name, path in paths.items()}}
-        self._pins()
         return {**handoff, "stage": stage, "infra": self.plan.get("infra"),
                 "upstream_receipts": {name: json.loads(path.read_text()) if path.exists()
                                       else {"status": "not_available"} for name, path in paths.items()}}
@@ -221,6 +439,8 @@ class Workflow:
             record = json.loads(coordinator.read_text())
             result["coordinator"] = {"recorded_state": record.get("state"),
                 "alive": (record.get("state") == "running" and alive(record.get("owner"))) if sys.platform == "linux" else None}
+        if (self.workspace / "attempts.json").exists():
+            result["attempts"] = self._attempts()["stages"]
         if sys.platform == "linux" and (self.workspace / "runtime/config.json").exists():
             kernel = Kernel(str(self.workspace / "runtime"))
             try:
@@ -238,15 +458,34 @@ class Workflow:
             if receipt["workflow_sha256"] != self.plan_sha or receipt["job_id"] != job["id"]:
                 raise ValueError("receipt identity drift")
             for item in receipt["outputs"]:
-                if digest(item["path"]) != item["sha256"]:
+                if not self._same(item["path"], item["sha256"], self._full):
                     raise ValueError("published output drift")
             return receipt
+        try:
+            receipt = self._publish(stage, job)
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            # Missing, escaped or malformed outputs are that stage's failure, not the coordinator's.
+            raise StageOutputError(str(error) or type(error).__name__) from None
+        atomic_json(path, receipt)
+        return receipt
+
+    def _publish(self, stage, job):
+        if "stdout_output" in stage:
+            # The tool only printed its result, for example because it runs as another user
+            # that cannot write here. The coordinator writes the declared output itself.
+            target = next(Path(item["path"]) for item in stage["outputs"] if item["id"] == stage["stdout_output"])
+            log = self.kernel.root / "jobs" / job["id"] / "output.log"
+            lines = [line for line in log.read_text(errors="replace")[-(1 << 20):].splitlines() if line.strip()]
+            value = json.loads(lines[-1]) if lines else None
+            if not isinstance(value, dict):
+                raise ValueError("stdout_output needs a JSON object on the last output line")
+            atomic_json(target, value)
         outputs = []
         for item in stage.get("outputs", []):
             output = Path(item["path"]).resolve()
             if not output.is_relative_to(self.workspace) or not output.is_file():
                 raise ValueError("missing or escaped stage output")
-            outputs.append(self.kernel.artifact(job["id"], self._job(stage) + "-" + item["id"], str(output)))
+            outputs.append(self.kernel.artifact(job["id"], job["id"] + "-" + item["id"], str(output)))
         if self.plan.get("infra") and stage.get("domain_phase") in {"inventory", "public_quality", "public_performance", "evaluate"}:
             from .infra import OUTPUTS
             from .infra_gate import verify_evidence
@@ -254,7 +493,7 @@ class Workflow:
             measurement = json.loads((self.workspace / (OUTPUTS[phase] + ".json")).read_text())
             verify_evidence(self.plan["infra"]["task"], measurement, self.workspace)
             for index, evidence in enumerate(measurement.get("evidence", [])):
-                outputs.append(self.kernel.artifact(job["id"], self._job(stage) + "-evidence-" + str(index), evidence["path"]))
+                outputs.append(self.kernel.artifact(job["id"], job["id"] + "-evidence-" + str(index), evidence["path"]))
         acceptance = None
         if "acceptance" in stage:
             spec = stage["acceptance"]
@@ -273,29 +512,37 @@ class Workflow:
                     contract = {"passed": False, "category": "E_MEASUREMENT", "reason": str(error)}
                 acceptance["measurement_contract"] = contract
                 acceptance["accepted"] = acceptance["accepted"] and contract["passed"]
-        receipt = {"workflow_sha256": self.plan_sha, "job_id": job["id"],
-                   "outputs": outputs, "acceptance": acceptance,
-                   "passed": acceptance is None or acceptance["accepted"]}
-        atomic_json(path, receipt)
-        return receipt
+        return {"workflow_sha256": self.plan_sha, "job_id": job["id"],
+                "outputs": outputs, "acceptance": acceptance,
+                "passed": acceptance is None or acceptance["accepted"]}
 
     def tick(self, router=None):
         if not goal.current(self.goal_binding):
             return dict(goal.STALE)
-        self._pins()
+        self._full = self._full_at is None or time.monotonic() - self._full_at >= FULL_VERIFY_S
+        self._pins(self._full)
+        if self._full:
+            self._full_at = time.monotonic()
         kernel = self._open()
         kernel.reconcile()
+        self._recover()
         jobs = {job["id"]: job for job in kernel.status()}
         states, ready = {}, []
         active, accepted = 0, []
         requirements = self.goal_binding["contract"]["requirements"] if self.goal_binding else {}
-        evidence = {}
+        evidence, errors = {}, {}
+        numbers = self._attempts()["stages"]
         for stage in self.plan["stages"]:
-            job = jobs.get(self._job(stage))
+            job = jobs.get(self._job(stage, numbers))
             if job is None:
                 states[stage["id"]] = "pending"
             elif job["status"] == "succeeded":
-                receipt = self._receipt(stage, job)
+                try:
+                    receipt = self._receipt(stage, job)
+                except StageOutputError as error:
+                    states[stage["id"]] = "invalid_output"
+                    errors[stage["id"]] = str(error)
+                    continue
                 states[stage["id"]] = "passed" if receipt["passed"] else "rejected"
                 if receipt["acceptance"] is not None:
                     accepted.append(receipt["passed"])
@@ -307,16 +554,32 @@ class Workflow:
             else:
                 states[stage["id"]] = job["status"]
                 active += job["status"] not in TERMINAL
+        # A tool that declares itself safe to repeat gets a new attempt after a
+        # process that is known to have ended. Uncertain states are never replayed.
+        for stage in self.plan["stages"]:
+            if states[stage["id"]] in {"failed", "timed_out"} and stage.get("retries", 0):
+                used = sum(entry["actor"] == "workflow" and entry["stage"] == stage["id"] for entry in self.retries())
+                if used < stage["retries"]:
+                    self._supersede(stage["id"], jobs, reason="automatic retry after " + states[stage["id"]],
+                                    actor="workflow")
+                    states[stage["id"]] = "pending"
         progress = {"stages": states}
+        if errors:
+            progress["stage_errors"] = errors
         gaps = sorted(requirements.keys() - evidence.keys())
         if requirements:
             progress.update(open_requirements=gaps, requirement_evidence=evidence)
         if not goal.current(self.goal_binding):
             return dict(goal.STALE)
-        bad = [name for name, state in states.items() if state in TERMINAL - {"succeeded"} or state in {"rejected", "orphaned"}]
+        bad = [name for name, state in states.items()
+               if state in TERMINAL - {"succeeded"} or state in {"rejected", "orphaned", "invalid_output"}]
         if bad:
             return {**progress, "status": "needs_review", "failed_stages": bad, "accepted": False}
         if all(state == "passed" for state in states.values()):
+            if not self._full:
+                # Never report completion on stat signatures alone: read every frozen byte once more.
+                self._full_at = None
+                return self.tick(router)
             if gaps:
                 return {**progress, "status": "needs_review", "category": "E_REQUIREMENT_EVIDENCE", "accepted": False}
             return {**progress, "status": "completed", "accepted": all(accepted) if accepted else None}
@@ -355,6 +618,9 @@ class Workflow:
                                "candidate_id": self.task, "revision": 1,
                                "stage_id": stage["id"], "argv": stage["argv"],
                                "cwd": stage["cwd"], "env": stage.get("env", {}),
+                               "env_inherit": [*ENV_BASE, *self.plan.get("env_passthrough", []),
+                                               *stage.get("env_passthrough", [])],
+                               **({"queue_timeout_s": stage["queue_timeout_s"]} if "queue_timeout_s" in stage else {}),
                                "resources": stage.get("resources", []),
                                "timeout_s": stage.get("timeout_s", 7200)})
                 states[stage["id"]] = "queued"
@@ -363,13 +629,7 @@ class Workflow:
     def run(self, router=None, timeout_s=86400, interval=0.25):
         if timeout_s <= 0 or interval <= 0:
             raise ValueError("positive run timeout and interval required")
-        lock = (self.workspace / "coordinator.lock").open("a+")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-            raise ValueError("workflow coordinator already running") from None
-        with lock:
+        with self._exclusive():
             coordinator = {"owner": owner(), "state": "running", "started_at": time.time()}
             atomic_json(self.workspace / "coordinator.json", coordinator)
             try:
@@ -379,12 +639,22 @@ class Workflow:
 
     def _loop(self, router, timeout_s, interval):
         deadline = time.monotonic() + timeout_s
+        transient = 0
         while time.monotonic() < deadline:
             try:
                 result = self.tick(router)
-            except (ValueError, OSError, RuntimeErrorCode) as error:
-                result = ({"status": "needs_review", "reason": str(error), "accepted": False}
-                          if goal.current(self.goal_binding) else dict(goal.STALE))
+                transient = 0
+            except (ValueError, RuntimeErrorCode, *TRANSIENT) as error:
+                if not goal.current(self.goal_binding):
+                    result = dict(goal.STALE)
+                elif isinstance(error, TRANSIENT) and transient < TRANSIENT_RETRIES:
+                    transient += 1
+                    time.sleep(min(interval * 2 ** transient, 5))
+                    continue
+                else:
+                    # The coordinator could not look; no stage is known to have failed.
+                    result = {"status": "needs_review", "category": "E_COORDINATOR", "accepted": None,
+                              "reason": str(error), "error_type": type(error).__name__}
             if result.get("category") == "E_STALE_GOAL":
                 return result  # Keep the last historical result and its evidence.
             atomic_json(self.workspace / "result.json", result)

@@ -47,12 +47,13 @@ def validate_advances(contract, ids):
         raise ValueError("advances must list unique requirement IDs from the bound goal")
 
 
-def validate_stages(binding, stages):
+def validate_stages(binding, stages, external=()):
+    """`external` names stages run once by a pinned upstream workflow, such as shared Infra phases."""
     contract = binding["contract"]
     requirements = contract["requirements"]
     advances = contract.get("stages")
     by_id = {stage["id"]: stage for stage in stages}
-    if not isinstance(advances, dict) or advances.keys() != by_id.keys():
+    if not isinstance(advances, dict) or advances.keys() != by_id.keys() | set(external):
         raise ValueError("goal contract stages must match the workflow stages")
     for ids in advances.values():
         validate_advances(contract, ids)
@@ -84,7 +85,8 @@ def observe(snapshot, since=""):
     projection["event"] = event
     if event:
         for key in ("category", "reason", "failed_stages", "active_candidate", "last_candidate",
-                    "accepted_candidate", "accepted", "open_requirements"):
+                    "accepted_candidate", "accepted", "open_requirements", "failure_class", "phase",
+                    "closed_by"):
             if key in snapshot:
                 projection[key] = snapshot[key]
     cursor = hashlib.sha256(json.dumps(projection, sort_keys=True).encode()).hexdigest()

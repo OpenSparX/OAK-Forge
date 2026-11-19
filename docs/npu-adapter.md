@@ -7,7 +7,7 @@
 1. `oak-forge init PATH` 生成 V81 模板。`connection_label: SA8397` 是提示；用真实探测填 soc_model、SDK 和后端版本。
 2. 提供工作负载、参考和 IO/状态清单，绑定公开/终验数据及每文件 SHA。核对准备端、量化端、编译端和 native 的相同 token/position/layout/精度语义。
 3. 注册 inventory/reference/profile/hypothesis/implement/compile/deploy/public_quality/public_performance/evaluate 前台脚本。编译部署任务省略 implement。命令用参数数组，不猜测特定 SDK flags。
-4. inventory 输出实际 backend、soc_model、sdk_version、htp_arch、backend_version，以及 scope/protocol/evidence。框架要求身份与冻结目标一致；版本相等只是当前模板的保守门槛，不是厂商兼容性证明。需要异版本组合时先建立新的平台适配与验证合同。
+4. inventory 输出实际 backend、soc_model、sdk_version、htp_arch、backend_version，以及 scope/protocol/evidence。框架要求身份与冻结目标一致；版本相等只是当前模板的保守门槛，不是厂商兼容性证明。需要异版本组合时先建立新的平台适配与验证合同。V81 以外的后端在 `task.json.adapters` 声明身份字段，见 [领域合同](infra-contract.md)。
 5. reference 建立等价路径；profile 收集原始 trace/放置；实现与编译输出需绑定源码/产物身份；部署使用新 staging，板端逐文件核验。
 6. public_quality 检查完整所需输出和状态边界；public_performance 按固定预热、重复与计时范围采样；evaluate 采用独立实现/数据，产生 [领域测量协议](infra-contract.md) 所需字段。
 
