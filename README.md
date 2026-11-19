@@ -2,6 +2,8 @@
 
 **面向推理加速、算子开发和编译部署的 Agent 框架。**
 
+当前版本为 v0.5.0。 [版本说明](docs/release-notes-v0.5.0.md)
+
 OAK-Forge 将领域 Skill、可接入编程 Agent 的 Worker、持久执行与独立验收组成一条优化闭环。任务输入是工作负载、目标加速器、数值/状态合同和资源预算；输出是带证据的候选实现、验收回执与可复核的经验草稿。
 
 v0.3.0 以 C2 的持久运行时为底座，吸收 A 的编程探索能力与 B 的领域知识、合同和诊断方法。首个领域适配接口面向 **Qualcomm QAIRT / HTP V81**；SA8397 是首个目标接入方向，真实 SoC、SDK 和板端运行时身份必须由项目确认。框架不包含特定模型、厂商 SDK、设备固件或已编译模型资产。
@@ -47,7 +49,7 @@ Campaign 当前执行预注册的候选策略，遇到合格的公开失败类�
 运行要求：Linux、Python 3.10+、可用 `/proc` 和可靠 POSIX 锁；运行时无第三方 Python 依赖。macOS 可安装、生成项目和查看计划，执行任务需转到 Linux。请使用当前产品分支或 Release 包：
 
 ```bash
-git clone --branch codex/agent-framework-product git@github.com:OpenSparX/OAK-Forge.git
+git clone --branch v0.5.0 git@github.com:OpenSparX/OAK-Forge.git
 cd OAK-Forge
 python3 -m venv .venv
 . .venv/bin/activate

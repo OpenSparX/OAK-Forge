@@ -1,4 +1,4 @@
-# Unreleased
+# v0.5.0 — 2026-11-19
 
 - Failures are sorted into candidate, infrastructure, coordinator and final classes. Tool crashes, timeouts and coordinator errors no longer close a candidate or the campaign; an evaluator that never produced a verdict is no longer recorded as `E_FINAL_ACCEPTANCE`.
 - Stage retries use fresh kernel attempts: `oak-forge retry`, `oak-forge infra retry-stage`, `oak-forge infra resolve --action abandon-candidate`, tool-declared `retries`, with superseded evidence kept under `attempts/` and an audit log. A rejected evaluation cannot be retried.
@@ -11,6 +11,12 @@
 - `budget.queue_timeout_s` bounds the wait for resource leases; budget exhaustion cancels jobs that have not started. Resource relations are a `resource_policy`; the default is the former built-in ADB rules, with error codes `resource_requires_lease` and `implied_resource_not_configured`.
 - `infra run --model` lets a model pick among eligible hypotheses from public results only. Evidence SHA is computed by the framework and optional in measurements.
 - Existing campaigns pin the installed framework sources and cannot be resumed after upgrading. Tools that relied on inherited SDK or device variables must list them in `env_passthrough`. See docs/upgrade-notes.md and docs/configuration.md.
+
+# v0.4.0 — 2026-11-19
+
+- Bind an active goal revision and its requirements to a frozen workflow or campaign. A changed goal stops new dispatch from the old revision.
+- Match requirement evidence to evaluator gates. Add a brief handoff with evidence references and a status cursor for external Agent wakeups.
+- Skip optional Router calls when all ready stages fit into the available slots.
 
 # v0.3.0
 
