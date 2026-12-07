@@ -12,7 +12,7 @@ import time
 
 from . import goal, skills
 from .acceptance import check
-from .runtime.kernel import (ENV_BASE, Kernel, RuntimeErrorCode, TERMINAL, atomic_json, checked_policy, digest,
+from .runtime.kernel import (ENV_BASE, Kernel, RuntimeErrorCode, TERMINAL, atomic_json, checked_hooks, checked_policy, digest,
                              fsync_dir, read_json, safe_name, owner, alive)
 
 # Storage and SQLite hiccups say nothing about a stage; the coordinator looks again.
@@ -28,6 +28,14 @@ BRIEF_NOTES, BRIEF_RETRIES = 12, 3
 
 class StageOutputError(ValueError):
     """A job exited zero without the outputs it declared; the failure belongs to that stage."""
+
+
+_DOMAIN_HOOKS: dict[str, dict] = {}
+
+
+def register_domain_hooks(name: str, hooks: dict) -> None:
+    """Register domain publish/binding hooks so Workflow never imports upper domain layers."""
+    _DOMAIN_HOOKS[name] = hooks
 
 
 def expand(value, workspace: Path):
@@ -50,6 +58,8 @@ def validate(plan: dict) -> None:
     passthrough(plan.get("env_passthrough", []))
     if "resource_policy" in plan:
         checked_policy(plan["resource_policy"])
+    if "lease_hooks" in plan:
+        checked_hooks(plan["lease_hooks"], plan.get("resources", {}))
     if plan.get("template"):
         raise ValueError("configure all template values and remove template: true before freezing")
     if plan.get("schema_version") != 1:
@@ -178,7 +188,7 @@ class Workflow:
             self.kernel = Kernel.initialize(str(self.workspace / "runtime"),
                                             self.plan.get("resources", {}),
                                             self.plan.get("device_serial", "unspecified"),
-                                            self.plan.get("resource_policy"))
+                                            self.plan.get("resource_policy"), self.plan.get("lease_hooks"))
             artifacts = [{"path": str(self.workspace / "workflow.json"), "sha256": self.plan_sha}]
             artifacts += [item for stage in self.plan["stages"] for item in stage.get("inputs", [])]
             artifacts += [{"path": item["path"], "sha256": item["sha256"]}
@@ -508,11 +518,12 @@ class Workflow:
                 raise ValueError("missing or escaped stage output")
             outputs.append(self.kernel.artifact(job["id"], job["id"] + "-" + item["id"], str(output)))
         if self.plan.get("infra") and stage.get("domain_phase") in {"inventory", "public_quality", "public_performance", "evaluate"}:
-            from .infra import OUTPUTS
-            from .infra_gate import verify_evidence
+            hooks = _DOMAIN_HOOKS.get("infra")
+            if hooks is None:
+                raise RuntimeError("infra domain hooks are not registered; import oak_forge.infra_gate first")
             phase = stage["domain_phase"]
-            measurement = json.loads((self.workspace / (OUTPUTS[phase] + ".json")).read_text())
-            verify_evidence(self.plan["infra"]["task"], measurement, self.workspace)
+            measurement = json.loads((self.workspace / (hooks["outputs"][phase] + ".json")).read_text())
+            hooks["verify_evidence"](self.plan["infra"]["task"], measurement, self.workspace)
             for index, evidence in enumerate(measurement.get("evidence", [])):
                 outputs.append(self.kernel.artifact(job["id"], job["id"] + "-evidence-" + str(index), evidence["path"]))
         acceptance = None
@@ -521,27 +532,48 @@ class Workflow:
             measurement_path = str(Path(spec["measurements"]).resolve())
             if measurement_path not in {item["path"] for item in outputs}:
                 raise ValueError("measurements must be a declared immutable output")
-            measurements = reported = json.loads(Path(measurement_path).read_text())
+            reported = json.loads(Path(measurement_path).read_text())
             if self.plan.get("infra"):
-                from .infra_gate import assess, resolve_pairs, verify_evidence
+                hooks = _DOMAIN_HOOKS.get("infra")
+                if hooks is None:
+                    raise RuntimeError("infra domain hooks are not registered; import oak_forge.infra_gate first")
                 task = self.plan["infra"]["task"]
-                try:
-                    # Paired gates are judged on the ratio the framework computes from raw pairs.
-                    measurements, _ = resolve_pairs(task, reported, task["acceptance"]["gates"])
-                except (ValueError, TypeError, AttributeError):
-                    pass  # the measurement contract below reports why
-            acceptance = check(spec["contract"], measurements)
-            if self.plan.get("infra"):
-                contract = assess(task, "evaluate", reported)
-                try:
-                    verify_evidence(task, measurements, self.workspace)
-                except (ValueError, KeyError, OSError) as error:
-                    contract = {"passed": False, "category": "E_MEASUREMENT", "reason": str(error)}
-                acceptance["measurement_contract"] = contract
-                acceptance["accepted"] = acceptance["accepted"] and contract["passed"]
+                # One computation of the verdict, shared with the campaign's classification:
+                # paired gates are judged on the statistic the framework computes from raw pairs.
+                verdict = hooks["final_verdict"](task, reported, self.workspace)
+                if verdict.get("category") == "E_MEASUREMENT":
+                    # Not a verdict. A malformed final measurement is a malformed output: the stage
+                    # is retried like a crash and is never recorded as a rejection.
+                    raise ValueError("final measurement does not meet the measurement contract: "
+                                     + str(verdict.get("reason")))
+                acceptance = {"accepted": verdict["passed"], "gates": verdict["gates"],
+                              "measurement_contract": verdict, "binding": self._binding(stage, task, reported)}
+            else:
+                acceptance = check(spec["contract"], reported)
+        leases = (job.get("data") or {}).get("external_leases")
         return {"workflow_sha256": self.plan_sha, "job_id": job["id"],
+                # Which pool lease (and so which device) the stage ran on, as the acquire hook reported it.
+                **({"external_leases": {name: {key: lease[key] for key in ("lease_id", "env", "acquired_at") if key in lease}
+                                        for name, lease in leases.items()}} if leases else {}),
                 "outputs": outputs, "acceptance": acceptance,
                 "passed": acceptance is None or acceptance["accepted"]}
+
+    def _binding(self, stage, task, reported):
+        """What a final verdict is about, recorded in its receipt: the receipted work of this
+        candidate it judged, the evaluator's own inputs (the held-out data among them) and the
+        platform identity the evaluator reported, which final_verdict has checked against the
+        frozen target."""
+        hooks = _DOMAIN_HOOKS.get("infra")
+        if hooks is None:
+            raise RuntimeError("infra domain hooks are not registered; import oak_forge.infra_gate first")
+        receipts = {}
+        for path in sorted((self.workspace / "receipts").glob("*.json")):
+            if path.stem != stage["id"]:
+                receipts[path.stem] = {"sha256": digest(path), "outputs": [
+                    {"path": item["path"], "sha256": item["sha256"]} for item in read_json(path)["outputs"]]}
+        return {"candidate_receipts": receipts,
+                "evaluator_inputs": [{"path": item["path"], "sha256": item["sha256"]} for item in stage.get("inputs", [])],
+                "platform": {key: reported.get(key) for key in (hooks["adapter"](task) or {}).get("identity", [])}}
 
     def tick(self, router=None):
         if not goal.current(self.goal_binding):

@@ -55,6 +55,41 @@ _KERNEL_INSTANCES: Any = weakref.WeakSet()
 _TRANSACTION_LOCAL = threading.local()
 
 
+LEASE_BUSY = 75  # an acquire hook that exits with this (EX_TEMPFAIL) means "nothing free now": wait and retry
+
+
+class LeaseBusy(Exception):
+    def __init__(self, resource: str, retry_s: float):
+        super().__init__(resource)
+        self.resource, self.retry_s = resource, retry_s
+HOOK_KEYS = {"acquire", "release", "renew", "renew_every_s", "timeout_s", "retry_s"}
+
+
+def checked_hooks(hooks: Any, resources: dict[str, Any] | None = None) -> dict[str, Any]:
+    """External lease hooks per resource: commands the runner calls around a job that holds the resource.
+
+    acquire  prints a JSON object on its last line, {"lease_id": str, "env": {NAME: value}?, "expires_at": n?},
+             exits LEASE_BUSY when nothing is free (the job keeps waiting), any other non-zero to fail the job
+    release  always called once the job's process is gone, with OAK_LEASE_ID
+    renew    optional, every renew_every_s seconds while the job runs, with OAK_LEASE_ID"""
+    if not isinstance(hooks, dict):
+        raise RuntimeErrorCode("invalid_lease_hooks", "lease_hooks maps a resource name to its hooks")
+    argv = lambda value: isinstance(value, list) and value and all(isinstance(a, str) and a and "\0" not in a for a in value)
+    number = lambda value, low, high: type(value) in (int, float) and low <= value <= high
+    for name, spec in hooks.items():
+        safe_name(name, "resource")
+        if resources is not None and name not in resources:
+            raise RuntimeErrorCode("invalid_lease_hooks", "lease hooks for an unconfigured resource: " + name)
+        if (not isinstance(spec, dict) or set(spec) - HOOK_KEYS or not argv(spec.get("acquire"))
+                or not argv(spec.get("release")) or ("renew" in spec and not argv(spec["renew"]))
+                or ("renew" in spec) != ("renew_every_s" in spec)
+                or not number(spec.get("renew_every_s", 60), 1, 86400) or not number(spec.get("timeout_s", 60), 1, 3600)
+                or not number(spec.get("retry_s", 5), 0.1, 3600)):
+            raise RuntimeErrorCode("invalid_lease_hooks", "hooks for %s: acquire and release argv; renew with "
+                                   "renew_every_s; timeout_s 1..3600, retry_s 0.1..3600" % name)
+    return hooks
+
+
 def _after_fork_child() -> None:
     """Never unlock a parent's inherited flock open-file-description in a child."""
     global _REGISTRY_LOCK, _ROOT_LOCKS, _LEASE_KERNELS, _TRANSACTION_LOCAL
@@ -195,7 +230,8 @@ class Kernel:
 
     @classmethod
     def initialize(cls, root: str, resources: dict[str, str] | None = None,
-                   serial: str = "unspecified", policy: dict[str, Any] | None = None) -> "Kernel":
+                   serial: str = "unspecified", policy: dict[str, Any] | None = None,
+                   lease_hooks: dict[str, Any] | None = None) -> "Kernel":
         directory = pathlib.Path(absolute(root, "root"))
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(directory / "initialization.lock", "a+") as lock:
@@ -206,6 +242,10 @@ class Kernel:
                                     for k, v in (resources or {}).items()}}
             if policy is not None:
                 wanted["policy"] = checked_policy(policy)
+            if lease_hooks:
+                wanted["lease_hooks"] = checked_hooks(lease_hooks, wanted["resources"])
+            if config.exists() and lease_hooks is not None and read_json(config).get("lease_hooks", {}) != (lease_hooks or {}):
+                raise RuntimeErrorCode("lease_hooks_config_immutable")
             if config.exists():
                 old = read_json(config)
                 if old["host"] != wanted["host"]:
@@ -677,7 +717,7 @@ class Kernel:
         return result
 
     def reconcile(self) -> list[dict[str, Any]]:
-        to_launch = []
+        to_launch, to_release = [], []
         with self.transaction() as db:
             for saved in list(db.execute("SELECT id FROM jobs WHERE status NOT IN ('succeeded','failed','cancelled','timed_out','stale','interrupted')")):
                 row = self._get(db, saved["id"])
@@ -701,6 +741,11 @@ class Kernel:
                         self._save(db, row, "interrupted")
                         db.execute("UPDATE attempts SET status='interrupted' WHERE job_id=?", (row["id"],))
                         self.event(db, "job.interrupted", row["id"], row["data"]["reconciliation"])
+                        if row["data"].get("external_leases") and not row["data"].get("external_released"):
+                            # The runner died holding pool leases and nothing runs on them any more.
+                            to_release.append((row["id"], row["data"]["external_leases"]))
+        for job_id, leases in to_release:
+            self._release_all(job_id, leases, "reconcile")
         for job_id in to_launch:
             self.launch(job_id)
         return self.status()
@@ -708,13 +753,87 @@ class Kernel:
     def _cancelled(self, job_id: str) -> bool:
         return bool(self.status(job_id)["data"].get("cancel_requested"))
 
-    def _acquire(self, job_id: str, spec: dict[str, Any]) -> list[tuple[str, int]]:
+    # --- external leases (lease_hooks) ---------------------------------------------
+
+    def _hook(self, job_id: str, name: str, hook: dict[str, Any], action: str,
+              lease: dict[str, Any] | None = None) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k not in ENV_NEVER and not k.startswith("NPU_RUNTIME_")}
+        env.update({"OAK_LEASE_RESOURCE": name, "OAK_LEASE_JOB_ID": job_id, "OAK_LEASE_ACTION": action,
+                    **({"OAK_LEASE_ID": lease["lease_id"]} if lease else {})})
+        return subprocess.run(hook[action], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=hook.get("timeout_s", 60), check=False)
+
+    def _acquire_external(self, job_id: str, name: str, hook: dict[str, Any]) -> dict[str, Any]:
+        try:
+            proc = self._hook(job_id, name, hook, "acquire")
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeErrorCode("lease_hook_failed", "%s acquire: %s" % (name, error)) from None
+        if proc.returncode == LEASE_BUSY:
+            raise LeaseBusy(name, hook.get("retry_s", 5))
+        if proc.returncode != 0:
+            raise RuntimeErrorCode("lease_hook_failed", "%s acquire exited %d: %s"
+                                   % (name, proc.returncode, proc.stderr.strip()[-400:]))
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        try:
+            value = json.loads(lines[-1]) if lines else None
+        except ValueError as error:
+            raise RuntimeErrorCode("lease_hook_failed", "%s acquire printed no JSON object: %s" % (name, error)) from None
+        env = value.get("env", {}) if isinstance(value, dict) else None
+        if (not isinstance(value, dict) or not isinstance(value.get("lease_id"), str) or not value["lease_id"]
+                or not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not k
+                                                    or k.startswith("NPU_RUNTIME_") or "\0" in k + v for k, v in env.items())):
+            raise RuntimeErrorCode("lease_hook_failed", "%s acquire must print {\"lease_id\": str, \"env\": {NAME: str}}"
+                                   % name)
+        expires = value.get("expires_at")
+        return {"lease_id": value["lease_id"], "env": env, "acquired_at": time.time(),
+                **({"expires_at": expires} if type(expires) in (int, float) else {})}
+
+    def _external(self, job_id: str, spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Acquire the external lease of every hooked resource of the job; all or none."""
+        hooks = self.config.get("lease_hooks") or {}
+        leases: dict[str, dict[str, Any]] = {}
+        try:
+            for name in spec["resources"]:
+                if name in hooks:
+                    leases[name] = self._acquire_external(job_id, name, hooks[name])
+        except BaseException:
+            for name, lease in leases.items():
+                self._after_hook(job_id, name, lease, "release")
+            raise
+        return leases
+
+    def _after_hook(self, job_id: str, name: str, lease: dict[str, Any], action: str) -> bool:
+        """Run a release or renew hook. Its failure is recorded as an event and never changes the job's outcome."""
+        hook = (self.config.get("lease_hooks") or {}).get(name)
+        if not hook or action not in hook:
+            return True
+        try:
+            proc = self._hook(job_id, name, hook, action, lease)
+            ok, detail = proc.returncode == 0, proc.stderr.strip()[-400:]
+        except (OSError, subprocess.SubprocessError) as error:
+            ok, detail = False, str(error)
+        if not ok:
+            with self.transaction() as db:
+                self.event(db, "lease.%s_failed" % action, job_id,
+                           {"resource": name, "lease_id": lease["lease_id"], "detail": detail})
+        return ok
+
+    def _release_all(self, job_id: str, leases: dict[str, dict[str, Any]], where: str) -> None:
+        released = {name: self._after_hook(job_id, name, lease, "release") for name, lease in leases.items()}
+        with self.transaction() as db:
+            row = self._get(db, job_id)
+            row["data"]["external_released"] = {"at": time.time(), "by": where, "ok": released}
+            self._save(db, row)
+
+    def _acquire(self, job_id: str, spec: dict[str, Any]) -> tuple[list[tuple[str, int]], dict[str, dict[str, Any]]]:
         # Retry the whole set, releasing partial acquisitions: control priority must
         # never retain board while waiting for a control job that itself needs board.
+        # External leases are taken after the lock files, and given back with them when busy.
         names = sorted(spec["resources"], key=lambda name: self.config["resources"][name])
         policy = self.config.get("policy", DEFAULT_POLICY)
         yields = {other for name in names for other in policy.get("yields_to", {}).get(name, [])}
         deadline = time.monotonic() + spec["queue_timeout_s"] if "queue_timeout_s" in spec else None
+        told_busy = False
         while True:
             held: list[tuple[str, int]] = []
             if self._cancelled(job_id):
@@ -744,11 +863,25 @@ class Kernel:
                         os.close(fd)
                         raise
                     held.append((name, fd))
-                return held
             except BlockingIOError:
                 for _, fd in held:
                     os.close(fd)
                 time.sleep(0.1)
+                continue
+            except BaseException:
+                for _, fd in held:
+                    os.close(fd)
+                raise
+            try:
+                return held, self._external(job_id, spec)
+            except LeaseBusy as busy:
+                for _, fd in held:
+                    os.close(fd)
+                if not told_busy:
+                    told_busy = True
+                    with self.transaction() as db:
+                        self.event(db, "job.lease_busy", job_id, {"resource": busy.resource, "retry_s": busy.retry_s})
+                time.sleep(busy.retry_s)
             except BaseException:
                 for _, fd in held:
                     os.close(fd)
@@ -821,6 +954,7 @@ class Kernel:
         directory = self.root / "jobs" / safe_name(job_id, "job")
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         held: list[tuple[str, int]] = []
+        external: dict[str, dict[str, Any]] = {}
         with open(directory / "runner.lock", "a+") as runner_lock:
             try:
                 fcntl.flock(runner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -844,7 +978,7 @@ class Kernel:
                 self.event(db, "job.waiting_resources", job_id, {"runner": row["data"]["runner"], "resources": spec["resources"]})
             child = None
             try:
-                held = self._acquire(job_id, spec)
+                held, external = self._acquire(job_id, spec)
                 with self.transaction() as db:
                     row = self._get(db, job_id)
                     if not self._current(db, spec):
@@ -872,6 +1006,8 @@ class Kernel:
                 env["TMP"] = str(temporary)
                 env["TEMP"] = str(temporary)
                 env.update(spec["env"])
+                for lease in external.values():
+                    env.update(lease["env"])  # e.g. CUDA_VISIBLE_DEVICES of the GPU the pool leased
                 env.update({"NPU_RUNTIME_ROOT": str(self.root), "NPU_RUNTIME_JOB_ID": job_id,
                             "NPU_RUNTIME_LEASE_NONCE": nonce, "NPU_RUNTIME_LEASES": encoded(claims)})
                 atomic_json(directory / "execution.json", {"argv": spec["argv"], "cwd": spec["cwd"],
@@ -892,16 +1028,26 @@ class Kernel:
                                            "started_monotonic": time.monotonic(),
                                            "queue_wait_s": started - row["created"],
                                            "lease_nonce_sha": hashlib.sha256(nonce.encode()).hexdigest(),
-                                           "leases": claims})
+                                           "leases": claims,
+                                           **({"external_leases": external} if external else {})})
                         self._save(db, row, "running")
                         db.execute("UPDATE attempts SET status='running' WHERE job_id=?", (job_id,))
                         self.event(db, "job.started", job_id, {"child": child_owner,
-                                   "queue_wait_s": row["data"]["queue_wait_s"], "resources": spec["resources"]})
+                                   "queue_wait_s": row["data"]["queue_wait_s"], "resources": spec["resources"],
+                                   **({"external_leases": {n: v["lease_id"] for n, v in external.items()}}
+                                      if external else {})})
                     # The child waits on this durable launch barrier before exec.
                     atomic_json(directory / "go.json", {"spec_sha": row["spec_sha"], "child": child_owner})
                     deadline = time.monotonic() + spec["timeout_s"]
                     outcome = "succeeded"
+                    hooks = self.config.get("lease_hooks") or {}
+                    renewed = {name: time.monotonic() for name in external}
                     while child.poll() is None:
+                        for name, lease in external.items():
+                            every = hooks.get(name, {}).get("renew_every_s")
+                            if every and time.monotonic() - renewed[name] >= every:
+                                self._after_hook(job_id, name, lease, "renew")
+                                renewed[name] = time.monotonic()
                         if self._cancelled(job_id):
                             outcome = "cancelled"
                             self._stop_owned(child, child_owner)
@@ -928,13 +1074,13 @@ class Kernel:
                     output.flush()
                     os.fsync(output.fileno())
                     self._finish(job_id, outcome, {"exit_code": code})
-            except BaseException as error:
+            except BaseException as error:  # oak-fallback: job-terminal-record
                 # Never clean up an arbitrary PID, only our still-owned child.
                 cleanup_error = None
                 if child is not None and child.poll() is None:
                     try:
                         self._stop_owned(child, child_owner)
-                    except BaseException as stopping:
+                    except BaseException as stopping:  # oak-fallback: cleanup-error-recorded
                         cleanup_error = str(stopping)
                 code = error.code if isinstance(error, RuntimeErrorCode) else type(error).__name__
                 outcome = ("cancelled" if code == "cancelled_while_queued"
@@ -942,6 +1088,14 @@ class Kernel:
                            else "timed_out" if code == "resource_wait_timeout" else "failed")
                 self._finish(job_id, outcome, {"error_code": code, "error": str(error), "cleanup_error": cleanup_error})
             finally:
+                if external:
+                    # Give the external leases back before the lock files, and only once our child is gone.
+                    if child is None or child.poll() is not None:
+                        self._release_all(job_id, external, "runner")
+                    else:
+                        with self.transaction() as db:
+                            self.event(db, "lease.kept", job_id, {"reason": "the job's process is still alive",
+                                                                  "leases": {n: v["lease_id"] for n, v in external.items()}})
                 for _, fd in held:
                     os.close(fd)
 

@@ -134,9 +134,9 @@ class ScanTests(TempCase):
             "    pass",
             "try:",
             "    load()",
-            "except KeyError:",                      # 13: narrow, but the error is simply dropped
+            "except KeyError:",                      # 13: narrow: a note, not a finding (V0.4.1)
             "    pass",
-            "with suppress(OSError):",               # 15
+            "with suppress(OSError):",               # 15: narrow as well
             "    load()",
             "subprocess.run(['make'])",              # 17: exit status never looked at
             "os.system('adb push model')",           # 18
@@ -146,8 +146,8 @@ class ScanTests(TempCase):
             "    def later():",
             "        raise ValueError('x')",
             ""]))
-        self.assertEqual(found, [(5, "swallowed_exception"), (9, "swallowed_exception"), (13, "discarded_exception"),
-                                 (15, "discarded_exception"), (17, "ignored_exit_status"), (18, "ignored_exit_status"),
+        self.assertEqual(found, [(5, "swallowed_exception"), (9, "swallowed_exception"),
+                                 (17, "ignored_exit_status"), (18, "ignored_exit_status"),
                                  (21, "swallowed_exception")])
 
     def test_python_errors_that_still_fail_the_stage_are_not_flagged(self):
@@ -248,7 +248,11 @@ class TermTests(TempCase):
         self.assertTrue(issues({"glossary": {"KV": 1}}))
         self.assertTrue(issues({"report": "yes"}))
         self.edit("task.json", lambda t: t.update(discipline={"mode": "strict"}))
-        self.assertIn("discipline takes fallbacks, glossary and report", infra.planning_report(self.project)["configuration_issues"])
+        self.assertIn("discipline takes fallbacks, glossary, report, require_submission_sources and reference_symbols",
+                      infra.planning_report(self.project)["configuration_issues"])
+        self.assertEqual(issues({"reference_symbols": ["reference.add_rmsnorm_quant_ref", "kit.ref.*"]}), [])
+        for bad in (["reference add"], "reference.f", [3], ["reference.*.f"]):
+            self.assertTrue(issues({"reference_symbols": bad}), bad)
 
 
 class CanaryTests(TempCase):
@@ -286,6 +290,10 @@ class ContractTests(TempCase):
         (self.project / "tools/measure.py").write_text(SLOPPY)
         self.edit("tools.json", lambda t: t["public_quality"].update(inputs=[{"path": "tools/measure.py"}]))
         self.assertEqual(self.issues(), ["undeclared error handling in a registered tool: tools/measure.py:4 swallowed_exception"])
+        # The finding says what to do: fixing a tool before freezing is expected, not a reason to stop.
+        report = infra.planning_report(self.project)
+        self.assertEqual(report["remedies"], [infra.TOOL_REVIEW_REMEDY])
+        self.assertIn("oak-fallback", report["remedies"][0])
         with self.assertRaisesRegex(ValueError, "tools/measure.py:4"):
             Campaign.create(self.project, self.root / "refused")
         (self.project / "tools/measure.py").write_text(SLOPPY.replace("except Exception:", "except Exception:  # oak-fallback: no-such-id"))
@@ -355,10 +363,13 @@ class ContractTests(TempCase):
         frozen, proposal, folder, root = self.frozen_candidate()
         stages = infra.candidate_plan(frozen, proposal, folder, root)["stages"]
         names = [stage["id"] for stage in stages]
+        # The implement tool declares a source output, so the no-op check (v0.5.0) sits before the first
+        # measuring stage, ahead of its negative test.
         self.assertEqual(names[names.index("implement"):names.index("public_quality") + 2],
-                         ["implement", "implement_gate", "compile", "deploy", "public_quality_canary",
+                         ["implement", "implement_gate", "compile", "deploy", infra.NO_OP_GATE, "public_quality_canary",
                           "public_quality", "public_quality_gate"])
-        self.assertEqual(names, infra.stage_ids(infra.PHASES, frozen["task"], frozen["tools"]))
+        self.assertEqual([name for name in names if name != infra.NO_OP_GATE],
+                         infra.stage_ids(infra.PHASES, frozen["task"], frozen["tools"]))
         by_id = {stage["id"]: stage for stage in stages}
         negative = by_id["public_quality_canary"]
         self.assertNotIn("domain_phase", negative)               # it publishes no measurement

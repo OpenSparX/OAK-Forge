@@ -47,10 +47,25 @@
 
 **统计量必须显式声明，没有默认值。** `statistic` 决定框架怎么把样本对变成一个数。门槛名字和样本形状都说明不了该用哪个统计量，所以框架不猜：没写 `statistic` 的声明在 `infra plan` 就是配置问题，到了运行期按 `E_MEASUREMENT` 拒绝。把一个 p 值当比值来算，或者把比值当 p 值来算，两个方向都不会抛异常、只会静默给出一个错的结论，这是必须在声明层面挡住的原因。
 
-| `statistic` | 适用于 | 额外字段 |
-|---|---|---|
-| `ratio` | 延迟、吞吐、内存这类正数量 | `min_pairs`（默认 3）、`noise_floor`（默认 0.015） |
-| `discordant_sign` | 逐项的 0/1 结果，例如每道题答对与否 | `min_pairs`（默认 3） |
+| `statistic` | 适用于 | 门槛方向 | 额外字段 |
+|---|---|---|---|
+| `ratio_bound` | 延迟、吞吐、内存这类正数量（推荐） | `min` 或 `max` | `confidence`（必填）、`min_pairs`（默认 3） |
+| `ratio` | 同上；为已有合同保留 | `min` 或 `max` | `min_pairs`（默认 3）、`noise_floor`（默认 0.015） |
+| `paired_difference` | 逐项 0/1 结果，要求候选**不比基线差太多**（量化交付的终验） | 只能 `min`，写 −δ | `confidence`（必填）、`min_pairs` |
+| `discordant_sign` | 逐项 0/1 结果，要求候选**显著更好** | 只能 `max`，写显著性水平 | `min_pairs`（默认 3） |
+
+**方向写进合同。** p 值只能用 `max` 判定（越小越显著），下置信界只能用 `min` 判定（越大越好）；写反的声明在 `infra plan` 是配置问题，运行期按 `E_MEASUREMENT` 拒绝。双侧检验不提供：它对大幅退化和大幅提升给出同一个 p 值，作门槛时两者都会通过。
+
+### `ratio_bound`：对数比的单侧 t 置信界
+
+```json
+"acceptance": {
+  "gates": {"latency_ratio": {"max": 1.0}},
+  "paired": {"latency_ratio": {"statistic": "ratio_bound", "confidence": 0.95, "min_pairs": 5}}
+}
+```
+
+框架对每对算 `ln(candidate / baseline)`，取均值 m 和样本标准差 s，`max` 门槛按上界 `exp(m + t × s / √n)` 判定，`min` 门槛按下界 `exp(m − t × s / √n)`，t 是自由度 n − 1 的单侧 Student-t 分位数（框架自己算，不依赖第三方库）。反馈的 `paired` 写 `value`（几何平均比）、`bound`、`confidence`、`log_spread`、`noise`（界相对点估计的半宽）和 `pairs`。在对数正态、相互独立的噪声下，没有真实变化的候选通过 “不更慢” 门槛的概率是 1 − confidence，与对数无关；样本对越多，界越紧，真实增益越容易被认可。
 
 ### `ratio`：比值与噪声下限
 
@@ -77,9 +92,26 @@
 
 门槛按 `bound` 判定，所以余量小于测量噪声的结果不算通过。基线或候选不是正数按 `E_MEASUREMENT` 处理——这正是逐项 0/1 结果不能用 `ratio` 的地方。
 
-### `discordant_sign`：配对二元结果的精确检验
+注意：极差随样本数增加而变大，所以 `ratio` 是**样本对越多越严**。2% 噪声、真实 5% 加速时，3 对通过约 57%，5 对降到约 33%，8 对约 12%；同样条件下 `ratio_bound` 是 65%、95%、99.9%。新合同用 `ratio_bound`。
 
-逐项的对错不是比值量。候选和基线都答对或都答错的题不携带信息，只有结论不一致的题（b、c）携带信息。框架对不一致对做**精确的双边符号检验**，即不走卡方近似的 McNemar 检验，用整数算术，`value` 就是精确的 p 值：
+### `paired_difference`：非劣效，准确率允许下降多少
+
+量化这类交付要证明的是 “没有明显变差”，不是 “有差异” 或 “没检出差异”。大 p 值只说明没检出差异，证明不了没变差。合同里冻结允许的下降 δ 和置信水平：
+
+```json
+"acceptance": {
+  "gates": {"accuracy_delta": {"min": -0.01}},
+  "paired": {"accuracy_delta": {"statistic": "paired_difference", "confidence": 0.95, "min_pairs": 200}}
+}
+```
+
+框架用逐项 0/1 结果计算候选减基线的准确率差的单侧下置信界（配对比例差的 score 检验反演，约束极大似然估计有闭式解；Nam 1997，Tango 1998），门槛是下界 ≥ −δ。反馈的 `paired` 写 `value`（准确率差的点估计）、`bound`（下界）、`confidence`、`candidate_wins`、`candidate_losses`、`pairs`。例：800 题里候选赢 4 题、输 5 题，下界是 −0.84 个百分点：δ = 1 个点时通过，δ = 0.5 个点时不通过。
+
+这是大样本方法。留出集很小时，精确无条件检验（Hsueh、Liu、Chen 2001）更合适，框架没有实现。
+
+### `discordant_sign`：候选是否显著更好
+
+逐项的对错不是比值量。候选和基线都答对或都答错的题不携带信息，只有结论不一致的题携带信息。框架对不一致对做**精确的单侧符号检验**，即不走卡方近似、带方向的 McNemar 检验，用整数算术，`value` 是候选至少赢这么多题的精确概率。10 胜 0 负得 1/1024，0 胜 10 负得 1.0：
 
 ```json
 "acceptance": {
@@ -96,7 +128,7 @@
 ]}
 ```
 
-反馈的 `paired` 记录 `value`（p 值）、`candidate_wins`、`candidate_losses`、`discordant`（b + c）和 `pairs`（总对数）。基线和候选必须是 0 或 1（JSON 的 `true`/`false` 也接受），其他值按 `E_MEASUREMENT` 处理。没有不一致对时 p 值是 1.0 —— 平局就是平局，不会变成一个刚好接近 1 的比值。
+反馈的 `paired` 记录 `value`（单侧 p 值）、`alternative`（`candidate_better`）、`candidate_wins`、`candidate_losses`、`discordant` 和 `pairs`（总对数）。它只回答 “是否显著更好”；“不比基线差” 用 `paired_difference`。基线和候选必须是 0 或 1（JSON 的 `true`/`false` 也接受），其他值按 `E_MEASUREMENT` 处理。没有不一致对时 p 值是 1.0 —— 平局就是平局，不会变成一个刚好接近 1 的比值。
 
 ### 两种统计量共同的规则
 
@@ -104,15 +136,47 @@
 
 `objective.metric` 是 `ratio` 成对门槛时，outcome 记录 `value` 和 `noise`。交付候选只在新候选的增益超过双方噪声的较大者时才更换，噪声范围内的“更快”不算改进。
 
+### 在测量进程里计时（`oak_forge.timing`，v0.5.1 候选）
+
+测量工具把候选 kernel 导入自己的进程计时时，候选能改工具的计时函数，也能对重复的输入返回缓存的输出。论文一篡改实验里，这样计时的冻结终验器对 20 个篡改样本全部判合格；按下面规则加固后 0 个。`oak_forge.timing` 把这些规则给项目自己的公开工具和终验工具：
+
+```python
+from oak_forge import timing
+
+clock = timing.capture(watch=["evalcore:make_inputs", "evalcore:compare"])   # 在导入候选之前
+kernel = load_candidate("kernel.py")
+result = clock.paired(kernel, reference,
+                      make_inputs=lambda k, draw: make_inputs({**case, "seed": 1000 * draw + k}),
+                      check=lambda out, expected: compare(out, expected)[0])
+measurement.update(clock.report({"latency_ratio": result}))
+clock.close()
+```
+
+```json
+"acceptance": {
+  "gates": {"latency_ratio": {"max": 1.0}, "timing_integrity_failures": {"max": 0}},
+  "paired": {"latency_ratio": {"statistic": "ratio_bound", "confidence": 0.95, "min_pairs": 10}}
+}
+```
+
+- `make_inputs(k, draw)` 返回第 k 组输入的参数元组：`draw` 为 0 时分配，之后每对之前把第 `draw` 次抽样的内容写进同一批缓冲区（非缓冲区参数每次必须相同）。`check(输出, 期望)` 返回布尔值或首项为布尔值的元组；期望由 `reference`（默认就是基线）在每次换内容之后算出。
+- 默认 20 对、每块 10 次调用、4 组输入、3 轮预热；CUDA 下每块之前清一个 256 MiB 的缓冲区以清空缓存。基线和候选交替先测。每行是一块的单次调用平均设备时间（毫秒），即成对门槛读取的 `{"baseline": ..., "candidate": ...}`。
+- 完整性检查（任一失败计入 `integrity.failures`，原因写进 `reasons`）：计时原语、本模块自己的函数和 `watch` 列出的对象仍是 `capture` 时那个对象且代码不变；传给 `paired` 的基线、参考、输入和核对函数代码不变；每组的最后一次输出和期望一致，不同组的输出不共用内存；能计数时候选块的 Triton 启动次数不少于 `launches_per_call` × 调用次数；块的设备时间不超过墙钟时间。
+- 另外两项（v0.5.1 候选，论文一 H4b 之后加的）：候选块里的 Triton 启动必须在计时流上；torch、torch.Tensor（含继承链）、torch.nn.functional、torch.cuda 的可调用对象不能被替换或遮住。
+- 看不到的：Python 以下的补丁、伪造的启动器调用或绕过启动器对象的启动、放到别的流上但不是 Triton 启动的工作、上述 torch 命名空间以外的库函数被改（除非列进 `watch`）、在内存里改写时钟对象、识别评测器的 kernel。
+
+每个门槛结论的 `budget` 记下这次判定用了多少样本对、花了多少秒（见 [配置与状态参考](configuration.md) 的门槛反馈文件）。
+
 ## 平台适配器
 
-内置三个：
+内置四个：
 
 | 后端 | scope | 加速器 | 证据校验 | 用途 |
 |---|---|---|---|---|
 | `qairt-htp` | `target_device` | 要求 | 是 | 真实板卡，限 `htp_arch: V81` |
 | `cpu-measured` | `cpu_measured` | 不要求 | **是** | 真数据、真测量，但跑在 CPU 主机上 |
 | `cpu-fixture` | `cpu_protocol_fixture` | 不要求 | 否 | 合成数值，只验证流程 |
+| `cuda-gpu` | `target_device` | 要求 | 是 | NVIDIA GPU：身份为 `backend`、`soc_model`（产品名）、`sdk_version`（驱动的 CUDA 版本）、`compute_capability`；inventory 须报告 `foreign_processes: []` |
 
 `cpu-measured` 存在的原因是：“没有加速器”和“证据不用校验”是两件不同的事。只有合成的协议样例跳过证据校验；`cpu_measured` 和真实设备一样要求 `workload/reference/io_contract` 三类清单，证据文件也一样逐个核哈希。
 
@@ -129,6 +193,21 @@
 ```
 
 `identity` 是 inventory 必须与冻结 target 逐项一致的字段，至少含 `backend/soc_model/sdk_version`。`equal` 把 inventory 的另一个字段绑定到某个 target 字段。`allowed` 限定 target 字段的取值。`device_resources`（默认 true）要求板端阶段配置资源租约。项目声明的适配器一律按真实硬件处理：scope 为 `target_device`，`accelerator_coverage` 要求 true，内置名称不能重定义。适配器只定义身份门槛，SDK 调用和测量仍由项目工具完成。
+
+### `cuda-gpu`
+
+inventory 工具可以只写一条命令，配合下面“外部租约钩子”分到的卡：
+
+```json
+"inventory": {"argv": ["{python}", "-m", "oak_forge", "probe", "--cuda", "--task", "{task}",
+                       "--output", "{workspace}/inventory.json"], "resources": ["gpu"]}
+```
+
+`probe --cuda` 用 nvidia-smi 读出产品名、驱动的 CUDA 版本、计算能力、UUID、驱动版本、显存和卡上的计算进程，原始输出存为证据文件。没给 `--gpu` 时用 `CUDA_VISIBLE_DEVICES` 的第一项，只有一张卡时用它。
+
+- target 写了 `gpu_uuid` 或 `driver_version` 时逐项核对，不写就只记录。
+- `foreign_processes` 必须为空：别的进程占着显存、也会影响计时，判 `E_PLATFORM`，结论的 `unclean` 列出这些进程。共享 inventory 只核对一次；卡由租约逐个阶段分配时，把 inventory 留在候选链路里，或者在 acquire 钩子里用 `probe --cuda --require-clean` 拒绝不干净的卡。
+- target 写了 `allow_tf32` 时，终验测量必须报告同一个值，否则不算对这个平台的结论（`E_MEASUREMENT`）。evaluate 和别的后端一样，也要报告身份字段。
 
 ## tools.json
 
@@ -160,6 +239,76 @@
 ```
 
 该脚本可调用真实编程 Agent，必须验证候选 IO/范围，并将生成源码作为上面声明的 output。compile 消费该源码；框架每次 tick 重新核验先前成功阶段的输出 SHA。文件数量可变时声明一个不可变产物清单，并由消费者核验其中每一项。不要只归档编译器的自然语言“完成”。
+
+## 框架外做的产物（infra submit）
+
+交付的保证是关于字节的：冻结的工具和输入、读留出集之前先过公开门槛、留出集次数上限、把交付文件和终验结论绑在一起的回执。这些都不要求产物本身是在 Campaign 阶段里做出来的。`infra submit` 让 Agent 用自己的脚本或 notebook 做事，做好了再把产物交给框架判：
+
+```bash
+oak-forge infra submit --campaign C --id my-v3 --entry compile \
+  --file bundle=/path/to/bundle.pt --hypothesis "自己脚本做的 QAT，第 3 版" [--run]
+oak-forge infra submit --campaign C --reaffirm my-v2 [--rationale "为什么现在判它"] [--run]
+```
+
+- **入口阶段** `--entry` 是 `implement`、`compile` 或 `deploy`（任务里有的那些），表示这些文件顶替哪个阶段的产出。入口阶段以及它之前的候选阶段（`hypothesis`、`implement` 等）都不在框架里跑；inventory、reference、profile 是候选阶段时照常跑，因为它们核对平台、校准公开门槛，提交的产物顶替不了它们。
+- **文件** `--file 名=路径` 的名字是被顶替阶段的工具在 `outputs` 里声明的产物 ID，或这些阶段自己的记录（`implementation`、`build`、`deployment` 等）。入口阶段工具声明的产物必须都给，因为后面的阶段要读；记录可以不给，框架会写一份说明来源的记录。产物声明的路径必须在 `{workspace}/` 下。
+- **提交时**框架把文件复制进 `CAMPAIGN/submissions/ID/`（只读），在 `submission.json` 里记下每个文件的 SHA，并注册一个带 `submission` 字段的假设。之后改原文件不影响结果；改了存放的副本，这个提交就永远不会运行（`infra digest` 的 `not_run` 里 `intact: false`）。
+- **运行时**候选链路是：照常跑的平台阶段 → 一个以入口阶段命名、角色为 `submission` 的框架阶段（把存放的副本发布成入口阶段的产出，逐字节核对）→ 之后每个阶段用冻结的工具照常跑，公开门槛在前，evaluate 在后。被跳过的阶段列在计划的 `external_stages` 里，绑定目标合同的项目照常匹配。
+- **预算和触发**：提交占一个候选名额，和普通候选一样计入留出集账本。它不等公开失败触发（有人点名要判这些字节，这不是自动选择），在可运行的假设里排最前；但终验拒绝之前注册的提交不会因拒绝而运行，规则和普通假设相同。文件固定，候选内重试对它不适用。
+- **只判这一个**：`--run`（或 `infra run --only ID`）只判这个提交，判完就停：不先跑别的候选，公开门槛没过也不接着跑由此触发的假设。另一个候选还开着（已占名额、没有结论）时拒绝，先把它跑完或放弃。续跑研究里有一次提交并运行先重判了另一个候选，它的终验拒绝又让刚提交的那个不能运行。
+- **暂停的提交**（`infra digest` 的 `not_run[].held`）：`carried` 是 rebase 带过来的，`registered_before_rejection` 是在最近一次终验拒绝之前登记的，两者都不会自己运行；`changed` 是存放的副本被改过，永远不会运行。前两种可以 `--reaffirm ID`：存放的字节不动、不复制、不换 ID，只给同一个假设一个新的登记戳（记下当时已有的结论数和留出集读取数，`reaffirmed: true`），审计日志记一条 `reaffirm`。这是提交人在知道那次拒绝、或者知道输入已经换过之后重新做的决定。
+- **记录**：`outcome.json` 带 `submitted: {entry}`；`infra deliver` 的交付记录带 `oak_forge.submission`（入口、被顶替的阶段、每个文件的 SHA 和来源路径、提交人），并写明被顶替的阶段和产物怎么做出来的不在这份记录覆盖范围内。
+- **续跑**：`infra rebase` 把提交重新存进后继 Campaign（列在输出的 `carried_submissions`）；不再符合当前工具声明的提交被丢弃，原因写在 `rebased_from.dropped_submissions`。带过来的提交是旧输入上做的字节，在后继里暂停，`--reaffirm` 之后才判；前一个 Campaign 最好的候选是提交时也不先重判，记为 `stale_lead`。续跑研究的 8 次 rebase 里，7 个后继的第一个候选都是这种旧字节，6 个没过公开门槛，1 个在自己训练用过的开发图像上过了公开门槛，花掉一次留出集读取后被拒。
+
+它做不到的：框架看不到产物是怎么做出来的，implement 之后的编码纪律检查不适用于提交的产物；它判的只是这些字节在冻结工具下的表现。`infra explore` 不接受提交。
+
+## 产物没变就不再测（E_NO_OP）
+
+implement、compile 或 deploy 的工具在 `outputs` 里声明了 `{workspace}/` 下的产物时，候选链路在第一个测量阶段（或它的反向测试）之前多一个框架阶段 `artifact_gate`。它把这次产出的文件与本 Campaign 已判过（有 outcome、不是被放弃的）每个候选回执里同一路径的产物逐字节比较，全部相同就以 `E_NO_OP` 结案，`same_as` 写明和谁相同。结案前 campaign 会用字节和回执重新算一遍，不只看阶段写的记录。
+
+- 默认比较最后一个声明了产物的生产阶段的产物。`task.json` 的 `no_op: {"artifacts": [...]}` 指定比较哪些，`no_op: false` 关闭。阶段记录（`implementation.json` 等）从不比较。
+- 不跑公开测量，不读留出集，不做候选内重试。它占一个候选名额。它不是开发反馈：`on_failure` 假设和下一个候选拿到的公开反馈，都按之前最后一个真实结论。
+- 被终验拒绝的字节换个 ID 再来，同样是 `E_NO_OP`：一个结论只给一次。
+- 只比字节。领域意义上的“没变”（文件不同但码字相同）写成项目自己的门槛。探索不做这项检查；v0.5.0 之前的目标合同没列 `artifact_gate`，检查对它关闭。
+
+## 生产侧热修（infra hotfix）
+
+长任务里训练或导出脚本出 bug 几乎不可避免。改了被冻结的工具文件就是漂移，以前只能 rebase，丢掉几个小时的进度，尽管“怎么判”一点没变。`infra hotfix --stage implement|compile|deploy --reason 原因` 把该阶段工具的输入文件按当前字节重新钉住：
+
+- **边界和 `infra submit` 相同。** 只有只被生产侧工具（implement/compile/deploy）钉住的文件能热修。一个文件同时是测量工具或门槛的输入、资产、Skill 或框架源码时拒绝：改它就是改“怎么判”，仍要 rebase。工具的命令行改了也要 rebase。
+- **拒绝的情况：** 还有其他冻结输入变了；coordinator 在运行；任务声明了编码纪律而改过的文件有违规；共享阶段还没跑完。
+- **记录：** `hotfixes.json`（附冻结摘要）写下序号、阶段、每个文件的新旧哈希、原因、操作者、当时已关闭几个候选。每次读取都重新核对边界，手工改记录去放行别的文件会被报告为漂移。之后的漂移检查按热修后的字节，新规划的候选钉住新字节，outcome 和交付记录写明 `hotfixes`。
+- **打开着的候选** 是用旧字节规划的，热修默认拒绝。`--rerun` 把它放弃（`resolution` 写明是哪次热修）并把它的假设以 `原ID-hfN` 重新注册，优先级最高。
+- 只有生产侧工具文件变了时，`infra run` 的拒绝信息和 `next` 直接给出热修命令；其他漂移仍指向 rebase。
+
+## 外部租约钩子（lease_hooks）
+
+锁文件只能保证本机上的进程互斥。GPU 池、预约系统这类外部算力台账，用 `project.json` 的 `lease_hooks` 接进 job 执行器：
+
+```json
+"resources": {"gpu": "/var/lock/oak/gpu.lock"},
+"lease_hooks": {"gpu": {"acquire": ["/opt/pool/lease", "acquire"], "release": ["/opt/pool/lease", "release"],
+                        "renew": ["/opt/pool/lease", "renew"], "renew_every_s": 600, "timeout_s": 60, "retry_s": 10}}
+```
+
+- **acquire** 在拿到锁文件之后、启动 job 之前调用，环境里有 `OAK_LEASE_RESOURCE`、`OAK_LEASE_JOB_ID`。成功时最后一行打印 `{"lease_id": "...", "env": {"CUDA_VISIBLE_DEVICES": "GPU-..."}}`，`env` 并入 job 的环境；退出码 75 表示暂无空闲，放回锁文件、隔 `retry_s` 秒再试（受 `queue_timeout_s` 约束）；其他非零或输出不合格，job 以 `lease_hook_failed` 失败，已拿到的其他租约会归还。
+- **renew** 在 job 运行期间每 `renew_every_s` 秒调用一次（同步执行，最长 `timeout_s`），带 `OAK_LEASE_ID`。
+- **release** 在 job 的进程结束后一定调用，先于释放锁文件；执行器自己死掉、子进程也已不在时，下一次 `reconcile` 补调。子进程还活着时不归还，记 `lease.kept` 事件。
+- release、renew 失败只记事件（`lease.release_failed`、`lease.renew_failed`），不改变 job 的结果。钩子应当幂等。
+- 租约写进 job 记录（`external_leases`、`external_released`）、`job.started` 事件和阶段回执，交付时能查到每个阶段跑在哪张卡上。
+- 做不到的：acquire 在外部台账上成功、但没打印出合格的 `lease_id` 时，框架无从归还这次租约。远程主机上的进程监督和取消不在这一版。
+
+## 交付记录的格式（task.json `delivery`）
+
+`infra deliver` 写的记录，顶层是每个 `--artifact 名=路径` 的绝对路径，加上 `oak_forge`（Campaign、候选、评测回执、平台、产物 SHA、留出集用量）。任务自己的交付格式往往还要文字字段，比如方法、结论、证据：用 `--field 名=文字` 给，原样写在顶层，`oak_forge.stated.fields` 列出它们并注明框架没有核对。任务可以声明这些名字，让记录一定是任务要的格式：
+
+```json
+"delivery": {"artifacts": ["bundle", "checkpoint"], "fields": ["method", "claim", "evidence"]}
+```
+
+声明了的产物或字段缺一个，`infra deliver` 就拒绝，什么都不写。名字由字母、数字、`_ . -` 组成；`oak_forge` 和 `reason` 是保留名，同一个名字不能既是产物又是字段。续跑研究里框架写的 13 份交付记录有 12 份缺任务要的方法、结论和证据字段，一个 Agent 手工补进了框架写的文件。
+
+不交付时写 `infra deliver --nothing --reason 原因 [--field 名=文字]`：声明的产物写成 `null`，顶层写 `reason`，`oak_forge` 记下 `delivered: false`、状态、用过的候选数、有没有已通过的候选，以及留出集预算和已用次数。它不声称任何结论，所以不要求有通过的候选，冻结输入漂移了也能写（漂移会列在记录里）。
 
 ## 阶段默认输出
 
@@ -229,8 +378,8 @@
 
 | 语言 | 规则 | 被标出的写法 |
 |---|---|---|
-| Python | `swallowed_exception` | `except:`、`except Exception`、`except BaseException`，且处理块里没有 `raise` 也没有退出进程；`contextlib.suppress(Exception)` |
-| Python | `discarded_exception` | 任何类型的 `except`，处理块只有 `pass`、`continue` 或 `...`；`contextlib.suppress(具体类型)` |
+| Python | `swallowed_exception` | `except:`、`except Exception`、`except BaseException`，且处理块不是在每条路径上都 `raise` 或退出进程（v0.4.1 起，`if 条件: raise` 之后还有别的出路也算）；`contextlib.suppress(Exception)` |
+| Python | `reference_use` | （v0.4.1，声明了 `discipline.reference_symbols` 时，只查候选代码）用到任务声明的参考实现：直接调用、别名、`getattr`、`importlib.import_module`、分派表、`from 模块 import *`，与外面包着什么控制流无关 |
 | Python | `ignored_exit_status` | 作为独立语句的 `os.system(...)`、`subprocess.call(...)`，以及没有 `check=True` 的 `subprocess.run(...)` |
 | Python | `constant_gate_value` | 门槛名直接对应一个字面常量：`{"numeric_pass": True}` 或 `value["numeric_pass"] = True`。这道门槛永远不会不通过 |
 | Python | `unparseable` | 当前解释器解析不了的文件。查不了就不算干净 |
@@ -238,7 +387,11 @@
 | Shell | `errors_disabled` | `set +e`、`set +o errexit` |
 | C/C++ | `swallowed_exception` | `catch (...)` 的处理块里没有 `throw`、`abort`、`exit`、`terminate` |
 
-不标出的写法：捕获后重新抛出；捕获后退出进程；捕获具体类型并做了实际处理（例如 `except KeyError: value = compute(key)`）；把 `subprocess.run` 的结果赋给变量。
+不标出的写法：捕获后重新抛出；捕获后退出进程；把 `subprocess.run` 的结果赋给变量。
+
+**窄异常只报告（v0.4.1）。** 捕获具体类型的 `except`（含 `contextlib.suppress(具体类型)`）不再判违规，而是写进审查结果的 `notes`（`narrow_handler`，并注明 `substitutes` 换用另一个调用的结果、`carries_on` 继续走到替代路径、`probe` 只是试探）。v0.4.0 把只有 `pass` 的窄异常判为 `discarded_exception`：V0.4 实验 60 个合法 kernel 中有 8 个在零拷贝 `t.view()` 外包 `except RuntimeError` 再换布局路径，进的仍是同一个 kernel，这类写法与真正的回退在语法上分不开。回退到参考实现由 `reference_symbols` 拦下；回退到手写计算只有运行期探针（`oak_forge.probes`）能看见。
+
+**跟随本地 import（v0.4.1）。** implement 门和 `infra submit` 的审查会把被审文件从自己目录（或所在包）import 的 Python 模块一并审查，结果里列在 `followed`；已安装的包和 Campaign 的冻结输入（任务自带的参考实现、工具包）不跟随。
 
 **兜底必须声明。** 确实需要的兜底，在被标出的那一行或它的上一行写注释 `oak-fallback: 标识`，标识必须在 `discipline.fallbacks` 里：
 
@@ -249,7 +402,7 @@ except KeyError:  # oak-fallback: cache-miss
     pass
 ```
 
-没有标记是违规；标记了但标识没有声明，是 `undeclared_fallback`，同样违规。声明过的兜底不算违规，但会连同文件和行号列在 `infra plan` 和 `infra digest` 里，复核的人能看到每一条兜底路径在哪。
+没有标记是违规（窄异常例外：不标记只报告，标记后列为已声明兜底）；标记了但标识没有声明，是 `undeclared_fallback`，同样违规。声明过的兜底不算违规，但会连同文件和行号列在 `infra plan` 和 `infra digest` 里，复核的人能看到每一条兜底路径在哪。
 
 ### 在哪里检查
 
@@ -387,7 +540,8 @@ Worker 提交前可以自查：`python -m oak_forge.discipline scan --task task.
 
 `campaign` 是另一个 Campaign 的目录，它必须已经有通过终验的候选。创建本 Campaign 时：
 
-- 记下上游当时交付的候选，把它的 outcome 和阶段回执放进冻结清单。之后这些字节变了算输入漂移。
+- 记下上游当时交付的候选，把它的 outcome、阶段回执，以及回执记录的每个产物的字节放进冻结清单。下游阶段读的是产物不是回执，所以产物被改、回执原样，也算输入漂移，运行被拒。冻结时若某个产物已经和它自己的回执对不上，`infra plan` 直接报出。
+- 要读的文件不在上游回执的产物里时，在声明里列出：`{"name": "kernel", "campaign": "...", "consumes": ["notes-for-downstream.txt"]}`，路径相对上游候选工作区，同样钉住字节。
 - 工具命令里可以用 `{upstream:kernel}`，它替换为上游那个候选的工作区。
 - 两边声明了同名接口时（上游 `provides`，本任务 `requires`），两份合同文件必须逐字节相同，否则不能创建。
 - 在上游目录里登记一条“谁建立在我的哪个候选上”（`dependents.json`）。上游目录不可写时不登记，本 Campaign 的冻结记录里 `registered` 为 false。
@@ -397,7 +551,7 @@ Worker 提交前可以自查：`python -m oak_forge.discipline scan --task task.
 - 本 Campaign 的 `infra status` 里 `upstream[].stale` 变为 true，`infra resume` 的 `attention` 写明“结果只对钉住的那一版成立”。
 - 上游的 `infra status` 里 `dependents[].stale` 变为 true，`infra resume` 的 `attention` 列出哪些 Campaign 还建立在旧的交付物上。
 
-框架不会自动重跑下游。要跟上新的上游，新建一个 Campaign，并在任务里写 `"predecessor": "../旧的-campaign"`。
+框架不会自动重跑下游。要跟上新的上游，用 `infra rebase --campaign 旧 --out 新 --reason 原因` 续到后继 Campaign：它以旧的为 `predecessor`，带上注册过的假设；公开结果最好的候选是假设时先重测它，是提交的产物时不重判。也可以手工新建一个 Campaign，并在任务里写 `"predecessor": "../旧的-campaign"`。
 
 ### 带上之前学到的
 
@@ -445,9 +599,10 @@ oak-forge infra resume --campaign /path/to/campaign [--max-chars 6000]
 - `tried`、`dead_ends`、`untried`、`notes` 四个列表各有条数上限（8、5、8、12）。超过上限或超出总字符数时，从当前最长的列表里一条一条去掉最旧的，直到放得下。
 - 假设和理由超过 240 字符的截短，目标超过 400 字符的截短。
 - 去掉和截短的数量都写在 `omitted` 里。简报不会不声不响地少东西。
-- `goal`、`rules`、`state`、`next`、`acceptance`、`pointers` 不参与裁剪。只有它们就超过上限时，照常输出，`size.within` 为 false。
+- 列表让完还放不下时，随任务增长的部分依次换成计数和指向：终验门槛表（只留个数、前几个名字和 `task.json` 的位置）、当前候选的失败门槛、关于上下游的警告。换下来的空间再让列表补回。门槛表超过上限的四分之一时最先换，因为它在 `task.json` 里有全文，而记录没有别处可找。换过的部分记在 `omitted.compacted`。
+- `goal`（已截短）、`rules`、`state`、`next`、`pointers` 不让位。`size.floor` 是全部让位后剩下的大小：只要 `--max-chars` 不小于它，`size.within` 就是 true。它取决于 Campaign 路径长度和目标，不随 Campaign 变长。
 
-所以 Campaign 跑得再久、候选和记录再多，这份简报的大小不变，变的只是 `omitted` 里的数字。要看被省略的内容，用 `infra digest` 和 `infra context --full`。
+所以 Campaign 跑得再久、候选、记录和门槛再多，这份简报都不超过上限，变的只是 `omitted` 里的数字。要看被省略的内容，用 `infra digest` 和 `infra context --full`。
 
 `infra status --since CURSOR` 在需要处理时（`wake: true`）会附带 `resume` 字段，给出这条命令：被唤醒的一方可能已经不记得之前的事了。
 
@@ -515,7 +670,8 @@ hypotheses 每项为 `id/hypothesis/technique/parameters/on_failure`。ID 不可
 | `candidate` | 实现的写法或报告不合格：`E_DISCIPLINE` | 先用候选内重试额度重做 `implement`；用尽后停止并等待处理，候选不关闭，不触发其他假设 |
 | `infrastructure` | 工具非零退出、超时、失联、输出缺失；平台或测量合同不符；工具接受了反向测试的坏输入：`E_COMPILE/E_DEPLOYMENT/E_TOOL/E_PLATFORM/E_MEASUREMENT/E_CANARY` | 停止并等待处理。候选不关闭，不写 outcome，不消耗新的候选预算 |
 | `coordinator` | 协调器自身读不到状态或核验报错：`E_COORDINATOR` | 存储类错误先自动重看 3 次。仍失败则停止，候选保持活动，原路径 `infra run` 继续 |
-| `final` | 独立 evaluate 给出了不达标结论：`E_FINAL_ACCEPTANCE` | 永久关闭自动调参，不接受新的 proposal，也不能重试 |
+| `candidate`（`E_NO_OP`） | 生产阶段的产物与已判过候选逐字节相同 | 结案，`same_as` 写明和谁相同；不测量、不读留出集、不重试，不作为开发反馈 |
+| `final` | 独立 evaluate 给出合格的测量，框架算出的结论不达标：`E_FINAL_ACCEPTANCE`。evaluate 非零退出时用同一个 `final_verdict` 计算；结论达标、测量不合格或没写明（或写错）平台，都不是终验结论，归为环境故障 | 被拒候选关闭，永不重试。声明了 `budget.holdout_uses` 且还有次数时调参继续（`tuning_open`）：拒绝不触发任何假设，拒绝之前注册的假设也不会因它运行，只有之后新注册的才能运行，注册记录写明当时已读过几次留出集。次数用完或没声明预算时永久关闭自动调参，不接受新的 proposal |
 
 evaluate 进程崩溃或超时且没有发布合格格式的测量时，属于 `infrastructure`，没有结论就不关闭 Campaign。evaluate 即使以非零退出，只要已发布格式合格且不达标的测量，仍按 `final` 处理。分类表示失败边界，不替代根因分析。
 

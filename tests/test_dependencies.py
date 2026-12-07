@@ -147,6 +147,10 @@ class UpstreamTests(TempCase):
         self.assertEqual(change("../kernel"), ["upstream must list campaigns"])
         self.assertEqual(change([{"name": "kernel", "campaign": "../nowhere"}]), ["upstream campaign unreadable: kernel"])
         self.assertEqual(change([{"name": "bad name", "campaign": "x"}]), ["upstream needs a unique name and a campaign path: None"])
+        self.assertEqual(change([{"name": "kernel", "campaign": "x", "consumes": "build.json"}]),
+                         ["upstream needs a unique name and a campaign path: kernel"])
+        self.assertEqual(change([{"name": "kernel", "campaign": "x", "pin": []}]),
+                         ["upstream needs a unique name and a campaign path: kernel"])
         unfinished = Campaign.create(self.make("other"), self.root / "unfinished")
         atomic_json(unfinished.root / "result.json", {"status": "running"})
         self.assertEqual(change([{"name": "kernel", "campaign": str(unfinished.root)}]),
@@ -171,6 +175,22 @@ class UpstreamTests(TempCase):
         built = json.loads((campaign.root / "candidates/repair-numerics/build.json").read_text())
         self.assertEqual(built, {"built_on": "repair-numerics"})                  # the placeholder reached the deliverable
         self.assertNotIn("attention", campaign.resume())
+        pinned = {item["path"] for items in campaign.frozen["upstream"][0]["outputs"].values() for item in items}
+        artifact = kernel.root / "candidates/repair-numerics/build.json"
+        self.assertIn(str(artifact), pinned)                                      # artifacts, not only their records
+
+        # The upstream artifact changes while its receipt and outcome stay intact. A downstream
+        # stage reads the artifact, so this is drift: history stays readable and running refuses.
+        original = artifact.read_bytes()
+        artifact.write_text(json.dumps({"method": "edited after acceptance"}))
+        self.assertEqual(campaign.drift(), ["campaign input drift: " + str(artifact)])
+        with self.assertRaisesRegex(ValueError, "campaign input drift"):
+            campaign.run(timeout_s=10)
+        late = self.make("late")
+        self.depend(kernel, late)
+        self.assertIn("upstream kernel artifact no longer matches its receipt: " + str(artifact), self.issues(late))
+        artifact.write_bytes(original)
+        self.assertEqual(campaign.drift(), [])
 
         # The upstream delivers a newer candidate. Nothing this campaign pinned has changed, so it
         # is not drift; what changes is what its results can be said to hold for.
@@ -202,6 +222,23 @@ class UpstreamTests(TempCase):
         outcome = kernel.root / "candidates/repair-numerics/outcome.json"
         atomic_json(outcome, {**json.loads(outcome.read_text()), "edited": True})
         self.assertEqual(campaign.drift(), ["campaign input drift: " + str(outcome)])
+
+    @LINUX
+    def test_a_named_consumed_file_is_pinned_and_must_lie_in_the_accepted_workspace(self):
+        kernel = self.upstream()
+        self.depend(kernel)
+        extra = kernel.root / "candidates/repair-numerics/notes-for-downstream.txt"
+        extra.write_text("tile size 64")
+        consume = lambda *paths: self.edit(self.project, "task.json", lambda t: t["upstream"][0].update(consumes=list(paths)))
+        consume("../baseline/build.json")
+        self.assertEqual(self.issues(), ["upstream kernel consumes a file that is not in its accepted workspace: "
+                                         "../baseline/build.json"])
+        consume("notes-for-downstream.txt")
+        self.assertEqual(self.issues(), [])
+        campaign = Campaign.create(self.project, self.root / "campaign")
+        self.assertEqual(campaign.frozen["upstream"][0]["outputs"]["consumes"][0]["path"], str(extra))
+        extra.write_text("tile size 128")
+        self.assertEqual(campaign.drift(), ["campaign input drift: " + str(extra)])
 
     @LINUX
     def test_both_sides_must_hold_the_same_version_of_a_shared_interface(self):

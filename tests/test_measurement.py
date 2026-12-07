@@ -51,6 +51,7 @@ def contract(task):
                                "memory_bytes": {"category": "E_PERFORMANCE"}}}
     task["objective"] = {"metric": "latency_ratio", "direction": "min"}
     task["budget"]["max_candidates"] = 4
+    task["budget"]["holdout_uses"] = 4
     return task
 
 
@@ -166,8 +167,8 @@ class PairedTests(TempCase):
 
 
 class DiscordantSignTests(TempCase):
-    """The exact two-sided sign test on paired 0/1 outcomes (McNemar without the
-    chi-square approximation), for accuracy gates that a ratio cannot express."""
+    """The exact one-sided sign test on paired 0/1 outcomes (McNemar without the chi-square
+    approximation, with a direction), for "the candidate is better" gates."""
 
     def task_with(self, rule, spec):
         task = json.loads(json.dumps(self.task))
@@ -187,7 +188,7 @@ class DiscordantSignTests(TempCase):
         self.assertEqual(infra.validate_task(task), [])
         # The case from the field report: 800 paired items, 5 losses against 4 wins.
         detail = self.judge(task, 4, 5, agreed=791)["paired"]["mcnemar_p_value"]
-        self.assertEqual(detail["value"], 1.0)  # exactly a tie; the ratio statistic bounded it at 1.0082
+        self.assertEqual(detail["value"], 382 / 512)  # at least 4 wins of 9 by chance; the ratio bounded it at 1.0082
         self.assertEqual((detail["candidate_wins"], detail["candidate_losses"]), (4, 5))
         self.assertEqual((detail["discordant"], detail["pairs"]), (9, 800))
         self.assertEqual(self.judge(task, 0, 0, agreed=800)["paired"]["mcnemar_p_value"]["value"], 1.0)
@@ -195,9 +196,27 @@ class DiscordantSignTests(TempCase):
     def test_a_one_sided_split_is_significant_and_exact(self):
         task = self.task_with({"max": 0.05}, {"statistic": "discordant_sign", "min_pairs": 3})
         result = self.judge(task, 10, 0, agreed=90)
-        self.assertEqual(result["paired"]["mcnemar_p_value"]["value"], 2 / 1024)  # 2 x C(10,0) / 2^10
+        self.assertEqual(result["paired"]["mcnemar_p_value"]["value"], 1 / 1024)  # C(10,10) / 2^10
+        self.assertEqual(result["paired"]["mcnemar_p_value"]["alternative"], "candidate_better")
         self.assertTrue(result["passed"], result)
-        self.assertFalse(self.judge(task, 6, 4, agreed=90)["passed"])  # p = 0.7539
+        self.assertFalse(self.judge(task, 6, 4, agreed=90)["passed"])  # p = 386/1024
+
+    def test_ten_losses_do_not_pass_where_ten_wins_do(self):
+        """The two-sided test gave both splits p = 2/1024, so a p <= 0.05 gate passed a candidate
+        that lost ten items and won none exactly as it passed one that won ten."""
+        task = self.task_with({"max": 0.05}, {"statistic": "discordant_sign", "min_pairs": 3})
+        lost = self.judge(task, 0, 10, agreed=90)
+        self.assertEqual(lost["paired"]["mcnemar_p_value"]["value"], 1.0)
+        self.assertFalse(lost["passed"])
+        self.assertTrue(self.judge(task, 10, 0, agreed=90)["passed"])
+
+    def test_a_p_value_gate_is_judged_below_its_level_only(self):
+        for rule in ({"min": 0.05}, {"max": 0}, {"max": 1}):
+            issues = infra.validate_task(self.task_with(rule, {"statistic": "discordant_sign", "min_pairs": 3}))
+            self.assertTrue(issues, rule)
+        task = self.task_with({"min": 0.05}, {"statistic": "discordant_sign", "min_pairs": 3})
+        refused = self.judge(task, 10, 0, agreed=90)          # unvalidated: still refused when judged
+        self.assertEqual((refused["passed"], refused["category"]), (False, "E_MEASUREMENT"))
 
     def test_outcomes_that_are_not_zero_or_one_are_refused(self):
         task = self.task_with({"max": 0.05}, {"statistic": "discordant_sign", "min_pairs": 3})
@@ -218,6 +237,139 @@ class DiscordantSignTests(TempCase):
         self.assertEqual((result["passed"], result["category"]), (False, "E_MEASUREMENT"))
         self.assertIn("positive baseline and candidate", result["reason"])
         self.assertTrue(infra.validate_task(self.task_with({"max": 0.05}, {"min_pairs": 3})))
+
+
+class NonInferiorityTests(TempCase):
+    """paired_difference: a lower confidence bound on candidate minus baseline accuracy, judged
+    against a margin the contract freezes. This is what "not meaningfully worse" means."""
+
+    def task_with(self, margin, confidence=0.95, **extra):
+        task = json.loads(json.dumps(self.task))
+        task["acceptance"]["gates"]["accuracy_delta"] = {"min": margin}
+        task["acceptance"]["paired"]["accuracy_delta"] = {"statistic": "paired_difference", "confidence": confidence,
+                                                          "min_pairs": 3, **extra}
+        task["acceptance"]["public"]["public_performance"]["accuracy_delta"] = {"category": "E_PERFORMANCE"}
+        return task
+
+    def judge(self, task, wins, losses, agreed=0, phase="public_performance"):
+        rows = ([{"baseline": 0, "candidate": 1}] * wins + [{"baseline": 1, "candidate": 0}] * losses
+                + [{"baseline": True, "candidate": True}] * agreed)
+        pairs = {"latency_ratio": self.pairs(0.8, 0.8, 0.8)["latency_ratio"], "accuracy_delta": rows}
+        return assess(task, phase, {**self.base, "memory_bytes": 1, "pairs": pairs})
+
+    def test_the_margin_decides_and_direction_matters(self):
+        task = self.task_with(-0.01)
+        self.assertEqual(infra.validate_task(task), [])
+        # The field case: 800 items, 4 wins and 5 losses. The estimate is -0.125 points.
+        detail = self.judge(task, 4, 5, agreed=791)["paired"]["accuracy_delta"]
+        self.assertEqual(detail["value"], -1 / 800)
+        self.assertAlmostEqual(detail["bound"], -0.0083945, places=6)
+        self.assertTrue(self.judge(task, 4, 5, agreed=791)["passed"])           # a 1-point loss is ruled out
+        self.assertFalse(self.judge(self.task_with(-0.005), 4, 5, agreed=791)["passed"])  # a 0.5-point loss is not
+        self.assertFalse(self.judge(task, 0, 10, agreed=90)["passed"])          # ten losses, no win
+        self.assertTrue(self.judge(task, 10, 0, agreed=90)["passed"])           # ten wins, no loss
+
+    def test_the_bound_is_the_boundary_of_the_score_test(self):
+        """Inverting the test: the bound passes -delta exactly when the score test at -delta rejects."""
+        from oak_forge.infra_gate import normal_quantile, paired_score
+        z = normal_quantile(0.95)
+        for wins, losses, agreed in [(4, 5, 791), (0, 0, 100), (3, 12, 85), (30, 10, 160), (0, 4, 0)]:
+            n = wins + losses + agreed
+            bound = self.judge(self.task_with(-0.01), wins, losses, agreed)["paired"]["accuracy_delta"]["bound"]
+            for margin in (-0.2, -0.05, -0.01, 0.0):
+                self.assertEqual(bound >= margin, paired_score(wins, losses, n, margin) > z or bound == margin,
+                                 (wins, losses, agreed, margin))
+        self.assertEqual(self.judge(self.task_with(-0.01), 0, 4)["paired"]["accuracy_delta"]["bound"], -1.0)
+
+    def test_the_restricted_estimate_maximizes_the_likelihood(self):
+        import math
+        from oak_forge.infra_gate import paired_score
+        for wins, losses, n, delta in [(4, 5, 800, -0.01), (12, 3, 60, -0.05), (0, 7, 40, -0.1), (9, 0, 30, 0.1)]:
+            m = n - wins - losses
+            low, high = max(0.0, -delta) + 1e-12, (1 - delta) / 2 - 1e-12
+            loglik = lambda x: ((losses * math.log(x) if losses else 0) + (wins * math.log(x + delta) if wins else 0)
+                                + (m * math.log(1 - 2 * x - delta) if m else 0))
+            for _ in range(300):                       # the log-likelihood is concave: ternary search
+                left, right = low + (high - low) / 3, high - (high - low) / 3
+                low, high = (left, high) if loglik(left) < loglik(right) else (low, right)
+            best = (low + high) / 2
+            brute = (wins - losses - n * delta) / math.sqrt(n * (2 * best + delta - delta * delta))
+            self.assertAlmostEqual(paired_score(wins, losses, n, delta), brute, places=6)
+
+    def test_declarations_fail_closed(self):
+        self.assertTrue(infra.validate_task(self.task_with(-0.01, confidence=None)))  # not a number
+        task = self.task_with(-0.01)
+        task["acceptance"]["paired"]["accuracy_delta"].pop("confidence")
+        self.assertTrue(any("confidence" in issue for issue in infra.validate_task(task)))
+        for margin, confidence in ((-0.01, 1.0), (-0.01, 0.5), (-1.0, 0.95), (1.0, 0.95)):
+            self.assertTrue(infra.validate_task(self.task_with(margin, confidence)), (margin, confidence))
+        upper = self.task_with(-0.01)
+        upper["acceptance"]["gates"]["accuracy_delta"] = {"max": 0.01}            # a lower bound judged as a ceiling
+        self.assertTrue(infra.validate_task(upper))
+        self.assertEqual(self.judge(upper, 10, 0, agreed=90)["category"], "E_MEASUREMENT")
+        self.assertEqual(self.judge(task, 1, 1)["category"], "E_MEASUREMENT")      # pairs but no declared confidence
+
+
+class RatioBoundTests(TempCase):
+    """ratio_bound: a one-sided Student-t bound on the geometric-mean ratio that tightens as
+    pairs accumulate, unlike the range band of the ratio statistic."""
+
+    def task_with(self, confidence=0.95, rule=None):
+        task = json.loads(json.dumps(self.task))
+        task["acceptance"]["paired"]["latency_ratio"] = {"statistic": "ratio_bound", "confidence": confidence, "min_pairs": 3}
+        if rule:
+            task["acceptance"]["gates"]["latency_ratio"] = rule
+        return task
+
+    def test_quantiles_match_published_tables(self):
+        from oak_forge.infra_gate import normal_quantile, t_quantile
+        for df, value in [(1, 6.313752), (2, 2.919986), (4, 2.131847), (10, 1.812461), (30, 1.697261)]:
+            self.assertAlmostEqual(t_quantile(0.95, df), value, places=5)
+        self.assertAlmostEqual(t_quantile(0.975, 2), 4.302653, places=5)
+        self.assertAlmostEqual(normal_quantile(0.95), 1.644854, places=6)
+        self.assertAlmostEqual(normal_quantile(0.975), 1.959964, places=6)
+
+    def test_bound_is_computed_by_the_framework(self):
+        import math
+        task = self.task_with()
+        self.assertEqual(infra.validate_task(task), [])
+        ratios = (0.80, 0.82, 0.78)
+        result = assess(task, "public_performance", {**self.base, "memory_bytes": 1, "pairs": self.pairs(*ratios)})
+        detail = result["paired"]["latency_ratio"]
+        logs = [math.log(r) for r in ratios]
+        mean = sum(logs) / 3
+        spread = math.sqrt(sum((v - mean) ** 2 for v in logs) / 2)
+        self.assertAlmostEqual(detail["bound"], math.exp(mean + 2.919986 * spread / math.sqrt(3)), places=5)
+        self.assertTrue(result["passed"])
+        lower = assess(self.task_with(rule={"min": 0.5}), "public_performance",
+                       {**self.base, "memory_bytes": 1, "pairs": self.pairs(*ratios)})["paired"]["latency_ratio"]
+        self.assertLess(lower["bound"], lower["value"])                      # a min gate is judged at the low end
+
+    def test_more_pairs_tighten_it_and_no_change_passes_at_the_stated_rate(self):
+        import math
+        import random
+        from oak_forge.infra_gate import resolve_pairs
+        rng = random.Random(7)
+        task = self.task_with(rule={"max": 1.0})
+        def passes(true_ratio, sigma, pairs, trials=1500):
+            count = 0
+            for _ in range(trials):
+                rows = [{"baseline": 10 * math.exp(rng.gauss(0, sigma)),
+                         "candidate": 10 * true_ratio * math.exp(rng.gauss(0, sigma))} for _ in range(pairs)]
+                count += resolve_pairs(task, {"pairs": {"latency_ratio": rows}}, task["acceptance"]["gates"])[0]["latency_ratio"] <= 1.0
+            return count / trials
+        self.assertLess(abs(passes(1.0, 0.02, 3) - 0.05), 0.02)               # 1 - confidence, by construction
+        self.assertLess(abs(passes(1.0, 0.02, 8) - 0.05), 0.02)
+        self.assertGreater(passes(0.95, 0.02, 5), passes(0.95, 0.02, 3))     # more pairs, more credit for a real gain
+
+    def test_declarations_fail_closed(self):
+        task = self.task_with()
+        task["acceptance"]["paired"]["latency_ratio"].pop("confidence")
+        self.assertTrue(any("confidence" in issue for issue in infra.validate_task(task)))
+        self.assertTrue(infra.validate_task(self.task_with(confidence=0.4)))
+        bad = self.task_with()
+        bad["acceptance"]["paired"]["latency_ratio"]["noise_floor"] = 0.01   # belongs to the range statistic
+        self.assertTrue(infra.validate_task(bad))
 
 
 class CalibrationTests(TempCase):

@@ -77,7 +77,7 @@ def main():
         final_sizes = [4, 9, 21, 55, 101]
         final_reference = [sum(k * k for k in range(n)) for n in final_sizes]
         performance = json.loads((a.workspace / "performance.json").read_text())
-        value = {**base, "numeric_pass": compute(method, final_sizes) == final_reference,
+        value = {**base, **task["target"], "numeric_pass": compute(method, final_sizes) == final_reference,
                  "state_exact": True, "accelerator_coverage": False,
                  "latency_ms": performance["latency_ms"], "memory_bytes": performance["memory_bytes"]}
     ctx.output(OUTPUTS[a.phase], value)

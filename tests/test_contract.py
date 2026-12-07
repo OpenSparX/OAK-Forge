@@ -34,7 +34,7 @@ task = json.loads(open(sys.argv[1]).read())
 performance = json.loads(open(os.path.join(sys.argv[2], "performance.json")).read())
 protocol = json.dumps(task["measurement_protocol"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 print("evaluator diagnostics are not the measurement")
-print(json.dumps({"numeric_pass": True, "state_exact": True, "accelerator_coverage": False,
+print(json.dumps({**task["target"], "numeric_pass": True, "state_exact": True, "accelerator_coverage": False,
                   "latency_ms": performance["latency_ms"], "memory_bytes": performance["memory_bytes"],
                   "measurement_source": task["scope"], "protocol_sha256": hashlib.sha256(protocol.encode()).hexdigest(),
                   "saw_undeclared": "OAK_PRIVATE_TOKEN" in os.environ, "saw_declared": os.environ.get("OAK_DECLARED")}))
@@ -226,8 +226,9 @@ class PublicGateTests(TempCase):
 
     def test_objective_may_use_a_project_performance_metric(self):
         task = project_gates(self.task())
-        self.assertEqual(infra.validate_task({**task, "objective": {"metric": "tokens_per_second", "direction": "max"}}), [])
-        self.assertTrue(infra.validate_task({**task, "objective": {"metric": "memory_bytes", "direction": "min"}}))
+        budget = {"budget": {**task["budget"], "holdout_uses": 2}}
+        self.assertEqual(infra.validate_task({**task, **budget, "objective": {"metric": "tokens_per_second", "direction": "max"}}), [])
+        self.assertTrue(infra.validate_task({**task, **budget, "objective": {"metric": "memory_bytes", "direction": "min"}}))
 
     @LINUX
     def test_project_public_gate_drives_replanning_and_tool_timeouts_apply(self):

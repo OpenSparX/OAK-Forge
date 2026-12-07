@@ -137,7 +137,7 @@ class InfraTests(unittest.TestCase):
         # Public checks pass, deliberately reject final numerical criterion by
         # using a separate evaluator with a valid but failing final measurement.
         script=self.project/'final.py'
-        script.write_text('from oak_forge.worker import WorkerContext\nfrom oak_forge.runtime.kernel import sha\nimport json\nc=WorkerContext.from_environment()\nt=json.loads((c.workspace.parent.parent/"task.json").read_text())\nc.output("measurements",{"numeric_pass":False,"state_exact":True,"accelerator_coverage":False,"latency_ms":1,"memory_bytes":1,"measurement_source":t["scope"],"protocol_sha256":sha(t["measurement_protocol"])})\n')
+        script.write_text('from oak_forge.worker import WorkerContext\nfrom oak_forge.runtime.kernel import sha\nimport json\nc=WorkerContext.from_environment()\nt=json.loads((c.workspace.parent.parent/"task.json").read_text())\nc.output("measurements",{**t["target"],"numeric_pass":False,"state_exact":True,"accelerator_coverage":False,"latency_ms":1,"memory_bytes":1,"measurement_source":t["scope"],"protocol_sha256":sha(t["measurement_protocol"])})\n')
         self.edit('tools.json',lambda t:t.update(evaluate={'argv':['{python}',str(script)],'inputs':[{'path':'final.py'}]}))
         campaign=Campaign.create(self.project,self.root/'campaign')
         result=campaign.run(timeout_s=300)

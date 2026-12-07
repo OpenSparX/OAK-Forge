@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 
 from .skills import inventory
 from .runtime.kernel import digest
+
+_APPLICABILITY_FIELD = re.compile(r"^(?:kind|scope|(?:target|workload)\.[A-Za-z][A-Za-z0-9_]*)$")
 
 
 def field(value, name):
@@ -31,8 +34,7 @@ def select(roots: list[str], task: dict, overrides: dict | None = None) -> dict:
         row.update(metadata=meta, metadata_sha256=digest(path), resources=[])
         mismatch, unknown = [], []
         for key, allowed in meta["applies_to"].items():
-            if key not in {"kind", "target.backend", "target.htp_arch", "target.soc_model", "target.sdk_version",
-                           "workload.family", "workload.precision", "workload.io_contract", "scope"}:
+            if not _APPLICABILITY_FIELD.fullmatch(key):
                 raise ValueError("unsupported applicability field: " + key)
             if not isinstance(allowed, list) or not allowed or any(not isinstance(v, str) for v in allowed):
                 raise ValueError("nonempty applicability value list required: " + key)

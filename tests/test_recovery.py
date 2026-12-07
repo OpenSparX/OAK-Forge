@@ -36,10 +36,32 @@ if proposal["parameters"].get("final") != "fail" and {only_marked!r}:
     runpy.run_module("oak_forge.infra_fixture", run_name="__main__")
     raise SystemExit(0)
 t = json.loads((c.workspace.parent.parent / "task.json").read_text())
-c.output("measurements", {{"numeric_pass": False, "state_exact": True, "accelerator_coverage": False,
+c.output("measurements", {{**t["target"], "numeric_pass": False, "state_exact": True, "accelerator_coverage": False,
                           "latency_ms": 1, "memory_bytes": 1, "measurement_source": t["scope"],
                           "protocol_sha256": sha(t["measurement_protocol"])}})
 raise SystemExit({code})
+"""
+
+# An evaluator on a task with a paired final gate. Each attempt reads its instruction from a
+# list: "crash" publishes an accepting measurement and then exits non-zero, "platform" names
+# another device, "malformed" leaves out a gate, "ok" is a clean accepting run.
+SCRIPTED_EVALUATOR = """import json, runpy, sys
+from pathlib import Path
+workspace, script = Path(sys.argv[1]), Path(sys.argv[2])
+steps = json.loads(script.read_text())
+step = steps.pop(0) if len(steps) > 1 else steps[0]
+script.write_text(json.dumps(steps))
+sys.argv = ["fixture", "evaluate", "--workspace", str(workspace)]
+runpy.run_module("oak_forge.infra_fixture", run_name="__main__")
+path = workspace / "measurements.json"
+value = json.loads(path.read_text())
+value["pairs"] = {"accuracy_delta": [{"baseline": 1, "candidate": 1}] * 95 + [{"baseline": 0, "candidate": 1}] * 5}
+if step == "platform":
+    value["soc_model"] = "another-board"
+if step == "malformed":
+    value.pop("numeric_pass")
+path.write_text(json.dumps(value))
+raise SystemExit(3 if step == "crash" else 0)
 """
 
 
@@ -121,8 +143,13 @@ class ContractTests(CampaignCase):
         task = json.loads((self.project / "task.json").read_text())
         self.assertEqual(task["shared_phases"], infra.SHAREABLE)
         self.assertEqual(infra.validate_task(task), [])
-        self.assertEqual(infra.validate_task({**task, "objective": {"metric": "latency_ms", "direction": "min"}}), [])
-        for change in [{"shared_phases": ["implement"]}, {"shared_phases": ["profile", "profile"]},
+        budget = {"budget": {**task["budget"], "holdout_uses": 2}}
+        self.assertEqual(infra.validate_task({**task, **budget, "objective": {"metric": "latency_ms", "direction": "min"}}), [])
+        # Tuning after an acceptance reads the held-out data again; how often is declared up front.
+        refused = infra.validate_task({**task, "objective": {"metric": "latency_ms", "direction": "min"}})
+        self.assertTrue(any("holdout_uses" in issue for issue in refused), refused)
+        for change in [{"budget": {**task["budget"], "holdout_uses": 0}},
+                       {"budget": {**task["budget"], "holdout_uses": True}}, {"shared_phases": ["implement"]}, {"shared_phases": ["profile", "profile"]},
                        {"objective": {"metric": "numeric_pass", "direction": "min"}},
                        {"objective": {"metric": "latency_ms", "direction": "fastest"}},
                        {"budget": {**task["budget"], "candidate_retries": -1}}]:
@@ -214,6 +241,60 @@ class FailureClassTests(CampaignCase):
         self.assertEqual(self.outcome(campaign, "baseline")["category"], "E_FINAL_ACCEPTANCE")
         with self.assertRaisesRegex(ValueError, "closed campaign"):
             campaign.retry_stage("evaluate", reason="roll the dice again")
+
+    def scripted(self, *steps):
+        """A paired final gate (non-inferiority, 5-point margin) and an evaluator that follows steps."""
+        script = self.root / "evaluator-steps.json"
+        script.write_text(json.dumps(list(steps)))
+        (self.project / "evaluate_tool.py").write_text(SCRIPTED_EVALUATOR)
+        self.edit("tools.json", lambda t: t.update(evaluate={
+            "argv": ["{python}", "{project}/evaluate_tool.py", "{workspace}", str(script)],
+            "inputs": [{"path": "evaluate_tool.py"}]}))
+        self.edit("task.json", lambda t: (
+            t["acceptance"]["gates"].update(accuracy_delta={"min": -0.05}),
+            t["acceptance"].update(paired={"accuracy_delta": {"statistic": "paired_difference", "confidence": 0.95,
+                                                              "min_pairs": 50}})))
+        self.correct_baseline()
+        self.assertEqual(infra.planning_report(self.project)["configuration_issues"], [])
+        return self.campaign()
+
+    def test_a_crash_after_an_accepting_paired_verdict_is_not_a_rejection(self):
+        """The campaign used to re-check a crashed evaluator's raw report, in which a paired gate
+        has no value, and close the campaign as rejected although the computed verdict passed."""
+        campaign = self.scripted("crash", "ok")
+        result = campaign.run(timeout_s=120)
+        self.assertEqual((result["category"], result["failure_class"]), ("E_TOOL", "infrastructure"), result)
+        self.assertFalse(result.get("closed"))
+        self.assertFalse((campaign.root / "candidates/baseline/outcome.json").exists())
+        campaign.retry_stage("evaluate", reason="evaluation host restarted")
+        result = campaign.run(timeout_s=120)
+        self.assertTrue(result["accepted"], result)
+        receipt = json.loads((campaign.root / "candidates/baseline/receipts/evaluate.json").read_text())
+        verdict = receipt["acceptance"]["measurement_contract"]
+        self.assertEqual(verdict["paired"]["accuracy_delta"]["statistic"], "paired_difference")
+        self.assertGreater(verdict["paired"]["accuracy_delta"]["bound"], -0.05)
+        # The receipt says what the verdict is about: the work it judged, the evaluator's own
+        # inputs and the platform the evaluator reported, which matched the frozen target.
+        binding = receipt["acceptance"]["binding"]
+        task = json.loads((campaign.root / "task.json").read_text())
+        self.assertEqual(binding["platform"], {key: task["target"][key] for key in ("backend", "soc_model", "sdk_version")})
+        self.assertTrue({"implement", "compile", "deploy", "public_quality", "public_performance"}
+                        <= set(binding["candidate_receipts"]))
+        self.assertIn(str((self.project / "evaluate_tool.py").resolve()),
+                      {str(Path(item["path"]).resolve()) for item in binding["evaluator_inputs"]})
+
+    def test_a_malformed_or_misplaced_final_measurement_is_not_a_rejection(self):
+        """Exit status zero used to make any failing final measurement a rejection, including one
+        that leaves out a gate or was taken on another device. Neither is a verdict."""
+        campaign = self.scripted("platform", "malformed", "ok")
+        for expected in ("frozen target: soc_model", "measurement contract"):
+            result = campaign.run(timeout_s=120)
+            self.assertEqual((result["category"], result["failure_class"], result["stage_state"]),
+                             ("E_TOOL", "infrastructure", "invalid_output"), result)
+            self.assertFalse((campaign.root / "candidates/baseline/outcome.json").exists())
+            self.assertIn(expected, result["stage_error"])
+            campaign.retry_stage("evaluate", reason="evaluator fixed")
+        self.assertTrue(campaign.run(timeout_s=120)["accepted"])
 
     def test_coordinator_error_is_retried_then_stops_without_an_outcome(self):
         self.correct_baseline()
@@ -355,7 +436,8 @@ class IterationTests(CampaignCase):
 class ObjectiveTests(CampaignCase):
     def test_objective_keeps_the_best_accepted_and_a_final_rejection_stops_tuning(self):
         self.correct_baseline()
-        self.edit("task.json", lambda t: t.update(objective={"metric": "latency_ms", "direction": "min"}))
+        self.edit("task.json", lambda t: (t.update(objective={"metric": "latency_ms", "direction": "min"}),
+                                          t["budget"].update(holdout_uses=3)))
         self.edit("hypotheses.json", lambda p: (p.pop(), p.append(
             {"id": "faster", "hypothesis": "Reduce latency further", "technique": "t",
              "parameters": {"method": "correct"}, "parent": "baseline", "on_accepted": True})))
@@ -377,6 +459,25 @@ class ObjectiveTests(CampaignCase):
         with self.assertRaisesRegex(ValueError, "closed campaign"):
             campaign.propose({"id": "again", "hypothesis": "h", "technique": "t", "parameters": {}, "on_accepted": True})
         self.assertEqual(campaign.run()["accepted_candidate"], best)
+
+    def test_the_holdout_budget_stops_tuning_after_its_last_use(self):
+        """Each acceptance read the held-out data; with one use declared, no further candidate
+        may be evaluated, so none is started."""
+        self.correct_baseline()
+        self.edit("task.json", lambda t: (t.update(objective={"metric": "latency_ms", "direction": "min"}),
+                                          t["budget"].update(holdout_uses=1)))
+        self.edit("hypotheses.json", lambda p: (p.pop(), p.append(
+            {"id": "faster", "hypothesis": "Reduce latency further", "technique": "t",
+             "parameters": {"method": "correct"}, "parent": "baseline", "on_accepted": True})))
+        campaign = self.campaign()
+        result = campaign.run(timeout_s=180)
+        self.assertEqual((result["status"], result["accepted_candidate"], result["closed"], result["holdout_exhausted"]),
+                         ("completed", "baseline", True, True), result)
+        self.assertEqual(campaign.budget()["candidates_used"], 1)                # "faster" never started
+        self.assertEqual((campaign.budget()["holdout_used"], campaign.budget()["holdout_uses"]), (1, 1))
+        self.assertEqual(campaign.resume()["state"]["holdout_used"], 1)
+        with self.assertRaisesRegex(ValueError, "closed campaign"):
+            campaign.propose({"id": "again", "hypothesis": "h", "technique": "t", "parameters": {}, "on_accepted": True})
 
 
 @LINUX

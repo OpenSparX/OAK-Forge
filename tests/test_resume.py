@@ -188,10 +188,79 @@ class ResumeTests(TempCase):
         resume = campaign.resume(2000)
         self.assertTrue({"state", "next", "rules", "acceptance"} <= set(resume))
         self.assertEqual(resume["size"]["within"], resume["size"]["chars"] <= 2000)
+        self.assertTrue(resume["size"]["within"] or resume["size"]["floor"] > 2000, resume["size"])
         self.assertEqual(resume["size"]["chars"], len(json.dumps(resume, ensure_ascii=False, sort_keys=True)))
         for bad in (1999, 3000.0, "6000"):
             with self.assertRaises(ValueError):
                 campaign.resume(bad)
+
+    def test_a_task_with_many_gates_keeps_its_cap_and_its_history(self):
+        """The fixed part of the brief used to grow with the task: 160 more gates gave about
+        10,000 characters against a 6,000 cap. The gate list now gives way to a count and a
+        pointer, and the notes, which exist nowhere else, keep the space."""
+        task = json.loads((self.project / "task.json").read_text())
+        public = task["acceptance"].setdefault("public", {phase: {name: {"category": category}
+                                                                  for name, category in gates.items()}
+                                                          for phase, gates in infra.DEFAULT_PUBLIC.items()})
+        for index in range(160):
+            name = "per_layer_relative_error_block_%03d" % index
+            task["acceptance"]["gates"][name] = {"max": 0.01}
+            public["public_quality"][name] = {"category": "E_NUMERICAL"}
+        atomic_json(self.project / "task.json", task)
+        self.assertEqual(infra.planning_report(self.project)["configuration_issues"], [])
+        campaign = self.campaign()
+        for index in range(40):
+            campaign.note("finding", "observation %d: " % index + "x" * 100, actor="agent")
+        for limit in (2000, 3500, 6000):
+            brief = campaign.resume(limit)
+            self.assertEqual(brief["size"]["chars"], len(json.dumps(brief, ensure_ascii=False, sort_keys=True)))
+            self.assertTrue(brief["size"]["within"], brief["size"])
+            self.assertIn("final_gates", brief["omitted"]["compacted"])
+            self.assertEqual(brief["acceptance"]["final_gates"]["count"], len(task["acceptance"]["gates"]))
+            self.assertTrue({"state", "next", "rules"} <= set(brief))
+        self.assertEqual(len(campaign.resume()["notes"]), 12)
+        # The part that never gives way does not grow with the campaign.
+        floor = campaign.resume()["size"]["floor"]
+        for index in range(100):
+            campaign.note("finding", "later %d: " % index + "y" * 100, actor="agent")
+        self.assertLessEqual(abs(campaign.resume()["size"]["floor"] - floor), 2)  # a count gained a digit
+
+    def test_what_grows_with_the_task_gives_way_before_the_state(self):
+        """160 failing gates on the active candidate and 90 warnings about other campaigns."""
+        campaign = self.campaign()
+        real_snapshot, real_digest = campaign.snapshot, campaign.digest
+        names = ["gate_%03d_" % index + "x" * 40 for index in range(160)]
+        failing = {"passed": False, "category": "E_NUMERICAL", "failed_gates": names, "values": dict.fromkeys(names, 1.0)}
+
+        def snapshot(**options):
+            state = real_snapshot(**options)
+            state.update(status="needs_review", active_candidate="wide", failure_class="candidate", category="E_NUMERICAL")
+            state["dependents"] = [{"campaign": "/elsewhere/c%03d" % index, "as": "k", "pinned_candidate": "old",
+                                    "stale": True} for index in range(50)]
+            state["upstream"] = [{"name": "up%02d" % index, "campaign": "/up/%d" % index, "pinned_candidate": "a",
+                                  "current_candidate": "b", "stale": True} for index in range(40)]
+            return state
+
+        def digest():
+            value = real_digest()
+            value["candidates"] = [{"candidate_id": "wide", "status": "open", "technique": "t", "hypothesis": "h",
+                                    "rounds": [{"gates": {"public_quality": failing}}]}]
+            return value
+        campaign.snapshot, campaign.digest = snapshot, digest
+        floor = campaign.resume()["size"]["floor"]
+        for limit in (max(2000, floor), 4000):
+            brief = campaign.resume(limit)
+            self.assertTrue(brief["size"]["within"], brief["size"])
+            self.assertEqual(brief["size"]["floor"], floor)
+            self.assertEqual((brief["state"]["status"], brief["state"]["active_candidate"]), ("needs_review", "wide"))
+            self.assertTrue(brief["next"]["do"])
+            self.assertTrue({"focus", "attention"} <= set(brief["omitted"]["compacted"]), brief["omitted"])
+            if "failing" in brief["focus"]:
+                self.assertEqual(brief["focus"]["failing"][0]["failed"], 160)
+                self.assertIn("more: see infra status", brief["attention"][-1])
+            else:                                                     # at the floor only counts remain
+                self.assertEqual(brief["focus"]["failing_phases"], 1)
+                self.assertIn("41 warning(s)", brief["attention"][0])          # 40 upstream, 1 for all dependents
 
     def test_every_stopping_state_names_a_next_step(self):
         campaign = self.campaign()
@@ -218,7 +287,14 @@ class ResumeTests(TempCase):
         self.assertEqual(step(status="completed")["read_first"], [str(campaign.root / "experience.json")])
         self.assertIn("digest", commands(status="budget_exhausted"))
         drifted = step(status="paused", integrity={"ok": False, "drift": ["campaign input drift: /x", "b", "c", "d"]})
-        self.assertEqual((drifted["commands"], len(drifted["read_first"])), ([], 3))
+        self.assertEqual(len(drifted["read_first"]), 3)
+        self.assertEqual([c.split(" --campaign")[0] for c in drifted["commands"]], ["oak-forge infra rebase"])
+        continued = step(status="paused", integrity={"ok": False, "drift": ["x"]}, successor={"campaign": "/next"})
+        self.assertEqual(continued["commands"], ["oak-forge infra resume --campaign /next"])
+        self.assertIn("explore", commands(status="needs_review", category="E_FINAL_ACCEPTANCE", failure_class="final",
+                                          tuning_open=True, last_candidate="a", budget={"holdout_uses": 3, "holdout_used": 1}))
+        self.assertIn("budget is spent", step(status="needs_review", category="E_FINAL_ACCEPTANCE",
+                                              budget={"holdout_uses": 1, "holdout_used": 1})["do"])
         self.assertIn("goal changed", step(status="needs_review", category="E_STALE_GOAL")["do"])
 
     @LINUX
@@ -302,7 +378,9 @@ class HandoffTests(TempCase):
         self.assertLess(before, size(full) / 2)
         for index in range(60):
             campaign.note("finding", "baseline observation %02d" % (20 + index), actor="agent", candidate="baseline")
-        self.assertLessEqual(abs(size(workflow.context("implement", brief=True)) - before), 4)   # only the omitted count widens
+        # Only the omitted count widens, and note timestamps print with a varying number of
+        # digits; 60 more notes would add thousands of characters if the handoff grew.
+        self.assertLessEqual(abs(size(workflow.context("implement", brief=True)) - before), 16)
 
     def test_the_brief_handoff_repeats_only_the_latest_retries(self):
         workflow = self.workflow(self.campaign())
