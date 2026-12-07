@@ -2,6 +2,8 @@
 
 **面向长时运行的推理加速、算子开发和编译部署的轻量 Agent 框架。**
 
+技术报告链接：[OAK-Forge Technical Report](https://github.com/OpenSparX/OAK-Forge-Technical-Report)
+
 OAK-Forge 用冻结的验收合同组织一轮推理优化。工程师或编程 Agent 提出假设，项目提供的 Worker 执行实现、编译、部署和测量，框架根据观测数据和固定规则作出判定。执行状态、候选结果和尝试回执保存在工作区，设备或会话中断后可以从同一份记录继续。
 
 当前版本为 **v0.6.0**，由 `main` 提供。Git 标签、Python 包和 CLI 使用同一版本号。 [变更记录](CHANGELOG.md) · [全部标签](https://github.com/OpenSparX/OAK-Forge/tags)
