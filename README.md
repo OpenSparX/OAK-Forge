@@ -2,7 +2,7 @@
 
 **面向 AI 基础设施优化（推理加速、算子开发与编译部署）的轻量、冻结合同 Agent 裁决与执行框架。**
 
-> 📄 **技术报告链接**：[OAK-Forge Technical Report](https://github.com/OpenSparX/OAK-Forge-Technical-Report)
+> 📄 **论文链接（arXiv）**：[arXiv:2612.09760](https://arxiv.org/abs/2612.09760) · **技术报告仓库**：[OAK-Forge Technical Report](https://github.com/OpenSparX/OAK-Forge-Technical-Report)
 
 OAK-Forge 将**观测执行**与**裁决判定**彻底解耦：外层工程师或编程 Agent 提出优化假设，项目 Worker 执行构建、部署与原始测量，框架基于冻结的验收合同、同作业交错配对统计、受预算约束的独立留出终验以及运行时完整性检查做出可复现裁决。所有状态、候选记录、回执与原始样本对持久化在文件系统中，无第三方 Python 运行时依赖，支持断点续跑与只读离线反事实回放。
 
@@ -93,7 +93,7 @@ oak-forge infra plan --project ./target
 
 ## 技术报告中的实证验证
 
-以下核心实证结果来自 2026 年 12 月修订版 [OAK-Forge Technical Report](https://github.com/OpenSparX/OAK-Forge-Technical-Report)（*OAK-Forge: Measuring and Mitigating Verdict Errors in AI-Infrastructure Agents*）：
+以下核心实证结果来自 2026 年 12 月修订版 [arXiv:2612.09760](https://arxiv.org/abs/2612.09760)（[OAK-Forge Technical Report](https://github.com/OpenSparX/OAK-Forge-Technical-Report)，*OAK-Forge: Measuring and Mitigating Verdict Errors in AI-Infrastructure Agents*）：
 
 | 实验 | 覆盖范围 | 关键实测结论 |
 |---|---|---|
